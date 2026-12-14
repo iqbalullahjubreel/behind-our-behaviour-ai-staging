@@ -1,0 +1,674 @@
+import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  BookOpen,
+  CheckCircle2,
+  ClipboardCheck,
+  ExternalLink,
+  FileSearch,
+  FlaskConical,
+  HelpCircle,
+  Loader2,
+  Plus,
+  Search,
+  Sparkles,
+  XCircle,
+} from 'lucide-react';
+
+type ScreeningStatus = 'pending' | 'relevant' | 'uncertain' | 'irrelevant';
+
+interface ContentQueueItem {
+  id: string;
+  topic: string;
+  status: 'queued' | 'researching' | 'completed' | 'failed';
+  research_notes: string | null;
+  error_message: string | null;
+  created_at: string;
+}
+
+interface ResearchEvaluation {
+  paper_id: string;
+  screening_status: ScreeningStatus;
+  relevance_score: number | null;
+  screening_reason: string | null;
+  evaluator_version: string | null;
+  evaluated_at: string | null;
+}
+
+interface ResearchPaper {
+  id: string;
+  content_id: string;
+  title: string;
+  doi: string | null;
+  abstract: string | null;
+  authors: string[];
+  publication_year: number | null;
+  publication_name: string | null;
+  source_url: string | null;
+  metadata: Record<string, unknown>;
+  evaluation: ResearchEvaluation;
+}
+
+interface AppState {
+  activeContentId: string;
+  defaultContentId: string;
+  supabaseConfigured: boolean;
+  defaultSearchPhrases: string[];
+  relatedConcepts: string[];
+  queue: ContentQueueItem[];
+  papers: ResearchPaper[];
+}
+
+type PipelineStage = 'collect' | 'enrich' | 'recover' | 'evaluate';
+
+export default function App() {
+  const [state, setState] = useState<AppState | null>(null);
+  const [selectedContentId, setSelectedContentId] = useState<string>('');
+  const [loadingState, setLoadingState] = useState<boolean>(true);
+  const [runningStage, setRunningStage] = useState<PipelineStage | null>(null);
+  const [stageSummary, setStageSummary] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const [newTopic, setNewTopic] = useState('');
+  const [addingTopic, setAddingTopic] = useState(false);
+
+  const [searchPhrasesInput, setSearchPhrasesInput] = useState('');
+  const [resultsPerSearch, setResultsPerSearch] = useState(5);
+  const [reevaluateAll, setReevaluateAll] = useState(false);
+
+  const [filterStatus, setFilterStatus] = useState<'all' | ScreeningStatus | 'missing_abstract'>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [expandedPaperId, setExpandedPaperId] = useState<string | null>(null);
+
+  const loadState = useCallback(async (contentId?: string) => {
+    setLoadingState(true);
+    setErrorMessage(null);
+    try {
+      const qs = contentId ? `?contentId=${encodeURIComponent(contentId)}` : '';
+      const response = await fetch(`/api/state${qs}`);
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || 'Unable to load research state.');
+      }
+      setState(data);
+      setSelectedContentId(data.activeContentId);
+      setSearchPhrasesInput((prev) =>
+        prev ? prev : (data.defaultSearchPhrases ?? []).join('\n'),
+      );
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to load research state.');
+    } finally {
+      setLoadingState(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadState();
+  }, [loadState]);
+
+  const activeTopic = useMemo(
+    () => state?.queue.find((q) => q.id === selectedContentId) ?? state?.queue[0] ?? null,
+    [state, selectedContentId],
+  );
+
+  const metrics = useMemo(() => {
+    const papers = state?.papers ?? [];
+    const missingAbstract = papers.filter((p) => !p.abstract?.trim()).length;
+    const relevant = papers.filter((p) => p.evaluation.screening_status === 'relevant').length;
+    const uncertain = papers.filter((p) => p.evaluation.screening_status === 'uncertain').length;
+    const irrelevant = papers.filter((p) => p.evaluation.screening_status === 'irrelevant').length;
+    const pending = papers.filter((p) => p.evaluation.screening_status === 'pending').length;
+    return {
+      total: papers.length,
+      missingAbstract,
+      relevant,
+      uncertain,
+      irrelevant,
+      pending,
+    };
+  }, [state]);
+
+  const filteredPapers = useMemo(() => {
+    const papers = state?.papers ?? [];
+    const query = searchQuery.trim().toLowerCase();
+
+    return papers.filter((paper) => {
+      if (filterStatus === 'missing_abstract') {
+        if (paper.abstract?.trim()) return false;
+      } else if (filterStatus !== 'all') {
+        if (paper.evaluation.screening_status !== filterStatus) return false;
+      }
+
+      if (!query) return true;
+      const haystack = [
+        paper.title,
+        paper.abstract ?? '',
+        paper.publication_name ?? '',
+        paper.doi ?? '',
+        ...(paper.authors ?? []),
+      ]
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(query);
+    });
+  }, [state, filterStatus, searchQuery]);
+
+  async function handleAddTopic(e: FormEvent) {
+    e.preventDefault();
+    const trimmed = newTopic.trim();
+    if (!trimmed) return;
+    setAddingTopic(true);
+    setErrorMessage(null);
+    try {
+      const response = await fetch('/api/queue', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ topic: trimmed }),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || 'Failed to add topic.');
+      }
+      setNewTopic('');
+      setSelectedContentId(data.id);
+      await loadState(data.id);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Failed to add topic.');
+    } finally {
+      setAddingTopic(false);
+    }
+  }
+
+  async function runStage(stage: PipelineStage) {
+    if (!selectedContentId) return;
+    setRunningStage(stage);
+    setErrorMessage(null);
+    setStageSummary(null);
+
+    try {
+      let endpoint = '';
+      let payload: Record<string, unknown> = { contentId: selectedContentId };
+
+      if (stage === 'collect') {
+        endpoint = '/api/pipeline/collect';
+        const phrases = searchPhrasesInput
+          .split('\n')
+          .map((line) => line.trim())
+          .filter(Boolean);
+        payload = {
+          ...payload,
+          searchPhrases: phrases,
+          resultsPerSearch,
+        };
+      } else if (stage === 'enrich') {
+        endpoint = '/api/pipeline/enrich';
+      } else if (stage === 'recover') {
+        endpoint = '/api/pipeline/recover';
+      } else if (stage === 'evaluate') {
+        endpoint = '/api/pipeline/evaluate';
+        payload = { ...payload, reevaluateAll };
+      }
+
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || 'Pipeline stage failed.');
+      }
+
+      if (stage === 'collect') {
+        setStageSummary(
+          `Collection complete: checked ${data.openalexChecked} OpenAlex and ${data.crossrefChecked} Crossref works; saved ${data.totalSaved} new records.`,
+        );
+      } else if (stage === 'enrich') {
+        setStageSummary(
+          `Enrichment complete: ${data.enriched} enriched, ${data.failed} unavailable, ${data.noDoi} without DOI.`,
+        );
+      } else if (stage === 'recover') {
+        setStageSummary(
+          `Abstract recovery complete: ${data.recovered} recovered out of ${data.missingFound} missing.`,
+        );
+      } else if (stage === 'evaluate') {
+        setStageSummary(
+          `Evaluation complete: ${data.newEvaluations} scored (${data.relevant} relevant, ${data.uncertain} uncertain, ${data.irrelevant} irrelevant, ${data.skipped} skipped).`,
+        );
+      }
+
+      await loadState(selectedContentId);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Pipeline execution error.');
+    } finally {
+      setRunningStage(null);
+    }
+  }
+
+  return (
+    <div className="min-h-screen bg-stone-50 text-stone-900">
+      <header className="border-b border-stone-200 bg-white">
+        <div className="mx-auto flex max-w-6xl flex-col gap-4 px-6 py-6 md:flex-row md:items-center md:justify-between">
+          <div>
+            <h1 className="text-2xl font-semibold tracking-tight text-stone-900">
+              Behind Our Behaviour
+            </h1>
+            <p className="mt-1 text-sm text-stone-600">
+              Automated psychology and human behaviour academic research pipeline
+            </p>
+          </div>
+
+          <form onSubmit={handleAddTopic} className="flex w-full max-w-md items-center gap-2">
+            <input
+              type="text"
+              value={newTopic}
+              onChange={(e) => setNewTopic(e.target.value)}
+              placeholder="Queue new research topic..."
+              className="w-full rounded-md border border-stone-300 bg-white px-3 py-2 text-sm text-stone-900 placeholder:text-stone-400 focus:border-stone-700 focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={addingTopic || !newTopic.trim()}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-stone-900 px-3.5 py-2 text-sm font-medium text-white hover:bg-stone-800 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {addingTopic ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
+              Queue Topic
+            </button>
+          </form>
+        </div>
+      </header>
+
+      <main className="mx-auto max-w-6xl space-y-6 px-6 py-6">
+        {errorMessage && (
+          <div className="rounded-md border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
+            {errorMessage}
+          </div>
+        )}
+
+        {stageSummary && (
+          <div className="rounded-md border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
+            {stageSummary}
+          </div>
+        )}
+
+        {/* Topic Selector & Overview */}
+        <section className="rounded-lg border border-stone-200 bg-white p-5">
+          <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
+            <div className="flex-1">
+              <label
+                htmlFor="topic-select"
+                className="block text-xs font-semibold tracking-wide text-stone-500 uppercase"
+              >
+                Active Content Queue Topic
+              </label>
+              <select
+                id="topic-select"
+                value={selectedContentId}
+                onChange={(e) => {
+                  const id = e.target.value;
+                  setSelectedContentId(id);
+                  void loadState(id);
+                }}
+                className="mt-1.5 w-full max-w-xl rounded-md border border-stone-300 bg-white px-3 py-2 text-sm font-medium text-stone-900 focus:border-stone-700 focus:outline-none"
+              >
+                {(state?.queue ?? []).map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.topic} ({item.status})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="grid grid-cols-3 gap-4 sm:grid-cols-6">
+              <MetricBox label="Papers" value={metrics.total} />
+              <MetricBox label="Missing Abs" value={metrics.missingAbstract} />
+              <MetricBox label="Relevant" value={metrics.relevant} tone="emerald" />
+              <MetricBox label="Uncertain" value={metrics.uncertain} tone="amber" />
+              <MetricBox label="Irrelevant" value={metrics.irrelevant} tone="stone" />
+              <MetricBox label="Pending" value={metrics.pending} tone="blue" />
+            </div>
+          </div>
+
+          {activeTopic?.research_notes && (
+            <pre className="mt-4 overflow-x-auto rounded-md border border-stone-200 bg-stone-50 p-3 text-xs whitespace-pre-wrap text-stone-700">
+              {activeTopic.research_notes}
+            </pre>
+          )}
+        </section>
+
+        {/* 4-Stage Pipeline Controls */}
+        <section className="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
+          <PipelineCard
+            step="1"
+            title="Collect Research"
+            description="Queries OpenAlex & Crossref for procrastination literature and screens titles/abstracts."
+            icon={<BookOpen className="h-4 w-4" />}
+            running={runningStage === 'collect'}
+            disabled={runningStage !== null || loadingState}
+            actionLabel="Run Collector"
+            onRun={() => void runStage('collect')}
+          >
+            <div className="mt-3 space-y-2">
+              <label className="block text-xs font-medium text-stone-600">
+                Search phrases (one per line)
+              </label>
+              <textarea
+                rows={3}
+                value={searchPhrasesInput}
+                onChange={(e) => setSearchPhrasesInput(e.target.value)}
+                className="w-full rounded border border-stone-300 px-2 py-1.5 text-xs text-stone-800 focus:border-stone-600 focus:outline-none"
+              />
+              <div className="flex items-center justify-between text-xs text-stone-600">
+                <span>Results / phrase:</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={25}
+                  value={resultsPerSearch}
+                  onChange={(e) => setResultsPerSearch(Number(e.target.value) || 5)}
+                  className="w-16 rounded border border-stone-300 px-2 py-1 text-right text-xs"
+                />
+              </div>
+            </div>
+          </PipelineCard>
+
+          <PipelineCard
+            step="2"
+            title="Enrich Metadata"
+            description="Looks up papers missing abstracts by DOI via Crossref and OpenAlex to backfill metadata."
+            icon={<Sparkles className="h-4 w-4" />}
+            running={runningStage === 'enrich'}
+            disabled={runningStage !== null || loadingState}
+            actionLabel="Run Enricher"
+            onRun={() => void runStage('enrich')}
+          />
+
+          <PipelineCard
+            step="3"
+            title="Recover Abstracts"
+            description="Strict title, DOI, and publication-year matching (min 80 chars) to recover missing abstracts."
+            icon={<FileSearch className="h-4 w-4" />}
+            running={runningStage === 'recover'}
+            disabled={runningStage !== null || loadingState}
+            actionLabel="Recover Abstracts"
+            onRun={() => void runStage('recover')}
+          />
+
+          <PipelineCard
+            step="4"
+            title="Evaluate Papers"
+            description="Rule-based scoring (0–100) across procrastination signals and 10 psychological concepts."
+            icon={<ClipboardCheck className="h-4 w-4" />}
+            running={runningStage === 'evaluate'}
+            disabled={runningStage !== null || loadingState}
+            actionLabel="Evaluate Papers"
+            onRun={() => void runStage('evaluate')}
+          >
+            <label className="mt-3 flex items-center gap-2 text-xs text-stone-700">
+              <input
+                type="checkbox"
+                checked={reevaluateAll}
+                onChange={(e) => setReevaluateAll(e.target.checked)}
+                className="rounded border-stone-300"
+              />
+              Re-evaluate already scored papers
+            </label>
+          </PipelineCard>
+        </section>
+
+        {/* Papers List */}
+        <section className="rounded-lg border border-stone-200 bg-white">
+          <div className="flex flex-col gap-3 border-b border-stone-200 p-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  ['all', 'All'],
+                  ['relevant', 'Relevant'],
+                  ['uncertain', 'Uncertain'],
+                  ['irrelevant', 'Irrelevant'],
+                  ['pending', 'Pending'],
+                  ['missing_abstract', 'Missing Abstract'],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setFilterStatus(key)}
+                  className={`rounded-md px-3 py-1.5 text-xs font-medium transition ${
+                    filterStatus === key
+                      ? 'bg-stone-900 text-white'
+                      : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            <div className="relative w-full sm:w-64">
+              <Search className="pointer-events-none absolute top-2.5 left-2.5 h-4 w-4 text-stone-400" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Filter by title, author, DOI..."
+                className="w-full rounded-md border border-stone-300 py-1.5 pr-3 pl-8 text-sm text-stone-900 placeholder:text-stone-400 focus:border-stone-700 focus:outline-none"
+              />
+            </div>
+          </div>
+
+          {loadingState ? (
+            <div className="flex items-center justify-center py-12 text-sm text-stone-500">
+              <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+              Loading research papers...
+            </div>
+          ) : filteredPapers.length === 0 ? (
+            <div className="py-12 text-center text-sm text-stone-500">
+              No papers match the current filter. Run Collect Research to gather academic works.
+            </div>
+          ) : (
+            <ul className="divide-y divide-stone-200">
+              {filteredPapers.map((paper) => {
+                const isExpanded = expandedPaperId === paper.id;
+                const evalInfo = paper.evaluation;
+                return (
+                  <li key={paper.id} className="p-4 transition hover:bg-stone-50/70">
+                    <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <StatusBadge status={evalInfo.screening_status} />
+                          {evalInfo.relevance_score !== null && (
+                            <span className="text-xs font-semibold text-stone-700">
+                              Score: {evalInfo.relevance_score}/100
+                            </span>
+                          )}
+                          {paper.publication_year && (
+                            <span className="text-xs text-stone-500">{paper.publication_year}</span>
+                          )}
+                          {paper.publication_name && (
+                            <span className="truncate text-xs text-stone-500">
+                              • {paper.publication_name}
+                            </span>
+                          )}
+                        </div>
+
+                        <h3 className="mt-1.5 text-sm font-semibold text-stone-900">
+                          {paper.title}
+                        </h3>
+
+                        {paper.authors?.length > 0 && (
+                          <p className="mt-1 text-xs text-stone-600">
+                            {paper.authors.slice(0, 6).join(', ')}
+                            {paper.authors.length > 6 ? ` +${paper.authors.length - 6} more` : ''}
+                          </p>
+                        )}
+
+                        {evalInfo.screening_reason && (
+                          <p className="mt-2 text-xs text-stone-600">
+                            <span className="font-medium text-stone-800">Screening note: </span>
+                            {evalInfo.screening_reason}
+                          </p>
+                        )}
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-2">
+                        {paper.source_url && (
+                          <a
+                            href={paper.source_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 rounded border border-stone-300 px-2.5 py-1 text-xs font-medium text-stone-700 hover:bg-stone-100"
+                          >
+                            Source
+                            <ExternalLink className="h-3 w-3" />
+                          </a>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setExpandedPaperId(isExpanded ? null : paper.id)}
+                          className="rounded border border-stone-300 px-2.5 py-1 text-xs font-medium text-stone-700 hover:bg-stone-100"
+                        >
+                          {isExpanded ? 'Hide Abstract' : paper.abstract ? 'Read Abstract' : 'No Abstract'}
+                        </button>
+                      </div>
+                    </div>
+
+                    {isExpanded && (
+                      <div className="mt-3 rounded-md border border-stone-200 bg-stone-50 p-3 text-xs leading-relaxed text-stone-700">
+                        {paper.abstract ? (
+                          <p>{paper.abstract}</p>
+                        ) : (
+                          <p className="italic text-stone-500">
+                            No abstract currently stored. Try running Enrich Metadata or Recover Abstracts.
+                          </p>
+                        )}
+                        {paper.doi && (
+                          <p className="mt-2 font-mono text-[11px] text-stone-500">
+                            DOI: {paper.doi}
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </section>
+      </main>
+    </div>
+  );
+}
+
+function MetricBox({
+  label,
+  value,
+  tone = 'default',
+}: {
+  label: string;
+  value: number;
+  tone?: 'default' | 'emerald' | 'amber' | 'stone' | 'blue';
+}) {
+  const colors = {
+    default: 'text-stone-900',
+    emerald: 'text-emerald-700',
+    amber: 'text-amber-700',
+    stone: 'text-stone-500',
+    blue: 'text-blue-700',
+  };
+  return (
+    <div className="rounded-md border border-stone-200 bg-stone-50 px-3 py-2 text-center">
+      <div className={`text-lg font-semibold ${colors[tone]}`}>{value}</div>
+      <div className="text-[11px] font-medium text-stone-500">{label}</div>
+    </div>
+  );
+}
+
+function PipelineCard({
+  step,
+  title,
+  description,
+  icon,
+  running,
+  disabled,
+  actionLabel,
+  onRun,
+  children,
+}: {
+  step: string;
+  title: string;
+  description: string;
+  icon: React.ReactNode;
+  running: boolean;
+  disabled: boolean;
+  actionLabel: string;
+  onRun: () => void;
+  children?: React.ReactNode;
+}) {
+  return (
+    <div className="flex flex-col justify-between rounded-lg border border-stone-200 bg-white p-4">
+      <div>
+        <div className="flex items-center gap-2 text-xs font-semibold text-stone-500 uppercase">
+          <span className="inline-flex h-5 w-5 items-center justify-center rounded bg-stone-100 text-stone-800">
+            {step}
+          </span>
+          {icon}
+          <span>Stage {step}</span>
+        </div>
+        <h2 className="mt-2 text-sm font-semibold text-stone-900">{title}</h2>
+        <p className="mt-1 text-xs leading-relaxed text-stone-600">{description}</p>
+        {children}
+      </div>
+
+      <button
+        type="button"
+        onClick={onRun}
+        disabled={disabled}
+        className="mt-4 inline-flex w-full items-center justify-center gap-2 rounded-md bg-stone-900 px-3 py-2 text-xs font-medium text-white hover:bg-stone-800 disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        {running ? (
+          <>
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            Running...
+          </>
+        ) : (
+          <>
+            <FlaskConical className="h-3.5 w-3.5" />
+            {actionLabel}
+          </>
+        )}
+      </button>
+    </div>
+  );
+}
+
+function StatusBadge({ status }: { status: ScreeningStatus }) {
+  if (status === 'relevant') {
+    return (
+      <span className="inline-flex items-center gap-1 rounded bg-emerald-100 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
+        <CheckCircle2 className="h-3 w-3" />
+        Relevant
+      </span>
+    );
+  }
+  if (status === 'uncertain') {
+    return (
+      <span className="inline-flex items-center gap-1 rounded bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-800">
+        <HelpCircle className="h-3 w-3" />
+        Uncertain
+      </span>
+    );
+  }
+  if (status === 'irrelevant') {
+    return (
+      <span className="inline-flex items-center gap-1 rounded bg-stone-200 px-2 py-0.5 text-[11px] font-medium text-stone-700">
+        <XCircle className="h-3 w-3" />
+        Irrelevant
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center gap-1 rounded bg-blue-100 px-2 py-0.5 text-[11px] font-medium text-blue-800">
+      Pending
+    </span>
+  );
+}

@@ -1,0 +1,23 @@
+
+name: Behind Our Behaviour - System Check
+
+on:
+  workflow_dispatch:
+
+jobs:
+  system-check:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Welcome
+        run: echo "Behind Our Behaviour automation is running!"
+
+      - name: Check execution environment
+        run: |
+          echo "System check successful."
+          echo "Repository: $GITHUB_REPOSITORY"
+          echo "Branch: $GITHUB_REF_NAME"
+          echo "Execution time: $(date -u)"
+
+      - name: Complete
+        run: echo "BUILD 01 system check completed."

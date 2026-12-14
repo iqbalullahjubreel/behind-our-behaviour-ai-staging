@@ -1,0 +1,29 @@
+
+name: Behind Our Behaviour - Research Evaluation
+
+on:
+  workflow_dispatch:
+
+jobs:
+  evaluate-research:
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Download repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run research evaluation engine
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          RESEARCH_CONTENT_ID: cc8c1312-3167-4af1-a4d5-e833ccce701b
+        run: |
+          python research/evaluate_research.py

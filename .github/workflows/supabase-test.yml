@@ -1,0 +1,46 @@
+
+name: Behind Our Behaviour - Supabase Connection Test
+
+on:
+  workflow_dispatch:
+
+jobs:
+  supabase-connection:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check Supabase connection
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -e
+
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_SECRET_KEY" ]; then
+            echo "ERROR: Supabase secrets are missing."
+            exit 1
+          fi
+
+          if [[ "$SUPABASE_SECRET_KEY" != sb_secret_* ]]; then
+            echo "ERROR: Expected a newer sb_secret_ key."
+            echo "Stop and check the key type before continuing."
+            exit 1
+          fi
+
+          payload=$(printf \
+            '{"topic":"BUILD 01 GitHub Actions connection test - %s","status":"queued"}' \
+            "$GITHUB_RUN_ID")
+
+          echo "Sending a test record to Supabase..."
+
+          curl --silent --show-error --fail-with-body \
+            --request POST \
+            "$SUPABASE_URL/rest/v1/content_queue" \
+            --header "apikey: $SUPABASE_SECRET_KEY" \
+            --header "Content-Type: application/json" \
+            --header "Prefer: return=representation" \
+            --data "$payload"
+
+          echo ""
+          echo "SUCCESS: Supabase accepted the test record."

@@ -1,0 +1,45 @@
+
+name: Behind Our Behaviour - Queue Read Test
+
+on:
+  workflow_dispatch:
+
+jobs:
+  read-queue:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Retrieve queued topics from Supabase
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+        run: |
+          set -e
+
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_SECRET_KEY" ]; then
+            echo "ERROR: Supabase secrets are missing."
+            exit 1
+          fi
+
+          echo "Connecting to Supabase..."
+
+          response=$(curl --silent --show-error --fail-with-body \
+            --get "$SUPABASE_URL/rest/v1/content_queue" \
+            --header "apikey: $SUPABASE_SECRET_KEY" \
+            --data-urlencode "select=id,topic,status" \
+            --data-urlencode "status=eq.queued" \
+            --data-urlencode "limit=5")
+
+          echo "$response" | jq .
+
+          count=$(echo "$response" | jq 'length')
+
+          echo "--------------------------------"
+          echo "Queued topics retrieved: $count"
+
+          if [ "$count" -eq 0 ]; then
+            echo "No queued topics were found."
+            exit 1
+          fi
+
+          echo "SUCCESS: GitHub can read the Supabase queue."
