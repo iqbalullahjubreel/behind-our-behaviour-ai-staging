@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { getServerConfig } from './config.js';
 import { normalizeDoi } from './textUtils.js';
 
 export interface ContentQueueItem {
@@ -50,20 +51,17 @@ export interface ResearchEvaluation {
   evaluated_at: string | null;
 }
 
-export const DEFAULT_CONTENT_ID =
-  process.env.RESEARCH_CONTENT_ID?.trim() || 'cc8c1312-3167-4af1-a4d5-e833ccce701b';
-
-const SUPABASE_URL = process.env.SUPABASE_URL?.trim().replace(/\/+$/, '') || '';
-const SUPABASE_KEY = process.env.SUPABASE_SECRET_KEY?.trim() || '';
+export const DEFAULT_CONTENT_ID = getServerConfig().defaultContentId;
 
 export function isSupabaseConfigured(): boolean {
-  return Boolean(SUPABASE_URL && SUPABASE_KEY);
+  return getServerConfig().supabaseConfigured;
 }
 
 function supabaseHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  const { supabaseSecretKey } = getServerConfig();
   return {
-    apikey: SUPABASE_KEY,
-    Authorization: `Bearer ${SUPABASE_KEY}`,
+    apikey: supabaseSecretKey,
+    Authorization: `Bearer ${supabaseSecretKey}`,
     'Content-Type': 'application/json',
     Accept: 'application/json',
     ...extra,
@@ -77,8 +75,9 @@ async function supabaseRequest<T>(
   body?: unknown,
   extraHeaders?: Record<string, string>,
 ): Promise<T> {
+  const { supabaseUrl } = getServerConfig();
   const qs = params ? `?${new URLSearchParams(params).toString()}` : '';
-  const url = `${SUPABASE_URL}/rest/v1/${table}${qs}`;
+  const url = `${supabaseUrl}/rest/v1/${table}${qs}`;
   const response = await fetch(url, {
     method,
     headers: supabaseHeaders(extraHeaders),
