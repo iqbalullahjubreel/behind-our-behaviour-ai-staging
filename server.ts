@@ -7,7 +7,7 @@ import {
   DEFAULT_SEARCH_PHRASES,
   runCollectResearch,
 } from './src/server/collectResearch.js';
-import { assertSafeEnvironmentConfig } from './src/server/config.js';
+import { assertSafeEnvironmentConfig, ServerConfig } from './src/server/config.js';
 import { runEnrichResearch } from './src/server/enrichResearch.js';
 import {
   RELATED_CONCEPTS,
@@ -23,10 +23,9 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-async function startServer() {
-  const config = assertSafeEnvironmentConfig();
+export function createApp(options?: { config?: ServerConfig; registerFallbacks?: boolean }) {
+  const config = options?.config ?? assertSafeEnvironmentConfig();
   const app = express();
-  const httpServer = http.createServer(app);
   app.use(express.json());
 
   app.get('/api/health', (_req, res) => {
@@ -172,9 +171,19 @@ async function startServer() {
     }
   });
 
-  app.use('/api', (_req, res) => {
-    res.status(404).json({ error: 'API route not found.' });
-  });
+  if (options?.registerFallbacks !== false) {
+    app.use('/api', (_req, res) => {
+      res.status(404).json({ error: 'API route not found.' });
+    });
+  }
+
+  return app;
+}
+
+export async function startServer() {
+  const config = assertSafeEnvironmentConfig();
+  const app = createApp({ config, registerFallbacks: true });
+  const httpServer = http.createServer(app);
 
   if (config.nodeEnv !== 'production') {
     const vite = await createViteServer({
@@ -198,9 +207,16 @@ async function startServer() {
       `Behind Our Behaviour (${config.appEnv}) server running at http://${config.host}:${config.port}`,
     );
   });
+
+  return { app, httpServer, config };
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+const isMainEntry =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === __filename && !process.env.VITEST;
+
+if (isMainEntry) {
+  startServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}

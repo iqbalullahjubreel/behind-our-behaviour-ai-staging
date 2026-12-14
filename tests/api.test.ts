@@ -1,0 +1,146 @@
+import request from 'supertest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { createApp } from '../server.js';
+import { loadServerConfig } from '../src/server/config.js';
+import { DEFAULT_CONTENT_ID, resetMockStoreForTests } from '../src/server/store.js';
+import * as textUtils from '../src/server/textUtils.js';
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+describe('Express API integration tests', () => {
+  const testConfig = loadServerConfig({ APP_ENV: 'staging', NODE_ENV: 'test' });
+  const app = createApp({ config: testConfig, registerFallbacks: true });
+
+  beforeEach(() => {
+    resetMockStoreForTests();
+    vi.spyOn(textUtils, 'sleep').mockResolvedValue(undefined);
+  });
+
+  it('GET /api/health returns staging status without exposing secrets', async () => {
+    const res = await request(app).get('/api/health');
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({
+      ok: true,
+      appEnv: 'staging',
+      supabaseConfigured: false,
+    });
+  });
+
+  it('GET /api/state returns seeded queue, papers with evaluations, and concepts', async () => {
+    const res = await request(app).get('/api/state');
+    expect(res.status).toBe(200);
+    expect(res.body.activeContentId).toBe(DEFAULT_CONTENT_ID);
+    expect(res.body.supabaseConfigured).toBe(false);
+    expect(res.body.queue).toHaveLength(1);
+    expect(res.body.papers).toHaveLength(4);
+    expect(res.body.papers[0].evaluation.screening_status).toBe('pending');
+    expect(res.body.relatedConcepts).toContain('emotion_regulation');
+  });
+
+  it('POST /api/queue validates input and creates a queued topic', async () => {
+    const badRes = await request(app).post('/api/queue').send({ topic: '   ' });
+    expect(badRes.status).toBe(400);
+    expect(badRes.body.error).toBe('Topic is required.');
+
+    const goodRes = await request(app)
+      .post('/api/queue')
+      .send({ topic: 'Habit Loops & Procrastination' });
+    expect(goodRes.status).toBe(201);
+    expect(goodRes.body.topic).toBe('Habit Loops & Procrastination');
+    expect(goodRes.body.status).toBe('queued');
+
+    const stateRes = await request(app).get(`/api/state?contentId=${goodRes.body.id}`);
+    expect(stateRes.status).toBe(200);
+    expect(stateRes.body.activeContentId).toBe(goodRes.body.id);
+    expect(stateRes.body.queue).toHaveLength(2);
+  });
+
+  it('POST /api/pipeline/* executes mocked collect, enrich, recover, and evaluate flows', async () => {
+    const notFoundCollect = await request(app)
+      .post('/api/pipeline/collect')
+      .send({ contentId: 'missing-topic-id' });
+    expect(notFoundCollect.status).toBe(404);
+
+    const longRecoveredAbstract =
+      'Procrastination is driven by short-term mood repair and task aversiveness rather than poor time estimation alone.';
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('https://api.openalex.org/works?')) {
+        return jsonResponse({
+          results: [
+            {
+              id: 'https://openalex.org/W-api-1',
+              doi: 'https://doi.org/10.1000/api-paper-1',
+              title: 'Procrastination and Task Aversiveness',
+              publication_year: 2024,
+              authorships: [{ author: { display_name: 'Dr. Test' } }],
+              primary_location: { source: { display_name: 'Behavioural Studies' } },
+              abstract_inverted_index: null,
+            },
+          ],
+        });
+      }
+      if (url.startsWith('https://api.crossref.org/works?')) {
+        return jsonResponse({ message: { items: [] } });
+      }
+      if (url.startsWith('https://api.crossref.org/works/')) {
+        if (url.includes('10.1000%2Fapi-paper-1')) {
+          return jsonResponse({
+            message: {
+              title: ['Procrastination and Task Aversiveness'],
+              DOI: '10.1000/api-paper-1',
+              published: { 'date-parts': [[2024]] },
+              abstract: longRecoveredAbstract,
+            },
+          });
+        }
+        return new Response('', { status: 404 });
+      }
+      if (url.startsWith('https://api.openalex.org/works/https://doi.org/')) {
+        return new Response('', { status: 404 });
+      }
+      throw new Error(`Unexpected external fetch URL: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const collectRes = await request(app).post('/api/pipeline/collect').send({
+      contentId: DEFAULT_CONTENT_ID,
+      searchPhrases: ['procrastination and task aversiveness'],
+      resultsPerSearch: 3,
+    });
+    expect(collectRes.status).toBe(200);
+    expect(collectRes.body.totalSaved).toBe(1);
+
+    const enrichRes = await request(app)
+      .post('/api/pipeline/enrich')
+      .send({ contentId: DEFAULT_CONTENT_ID });
+    expect(enrichRes.status).toBe(200);
+    expect(enrichRes.body.enriched).toBe(1);
+
+    const recoverRes = await request(app)
+      .post('/api/pipeline/recover')
+      .send({ contentId: DEFAULT_CONTENT_ID });
+    expect(recoverRes.status).toBe(200);
+    expect(recoverRes.body.missingFound).toBe(3);
+
+    const evalRes = await request(app)
+      .post('/api/pipeline/evaluate')
+      .send({ contentId: DEFAULT_CONTENT_ID, reevaluateAll: false });
+    expect(evalRes.status).toBe(200);
+    expect(evalRes.body.newEvaluations).toBe(5);
+    expect(evalRes.body.relevant).toBe(2);
+    expect(evalRes.body.uncertain).toBe(3);
+  });
+
+  it('returns 404 JSON for unknown /api/* routes', async () => {
+    const res = await request(app).get('/api/unknown-endpoint');
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual({ error: 'API route not found.' });
+  });
+});

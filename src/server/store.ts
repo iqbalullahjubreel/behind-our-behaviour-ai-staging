@@ -91,85 +91,104 @@ async function supabaseRequest<T>(
   return (text ? JSON.parse(text) : null) as T;
 }
 
-// In-memory store used when Supabase env vars are not provided
-const mockQueue: ContentQueueItem[] = [
-  {
-    id: DEFAULT_CONTENT_ID,
-    topic: 'Procrastination, Emotion Regulation & Temporal Motivation',
-    status: 'queued',
-    research_notes: null,
-    error_message: null,
-    created_at: new Date().toISOString(),
-  },
-];
-
-const mockSources: ResearchSource[] = [];
-
-const mockPapers: ResearchPaper[] = [
-  {
-    id: 'paper-steel-2007',
-    content_id: DEFAULT_CONTENT_ID,
-    title: 'The nature of procrastination: A meta-analytic and theoretical review of quintessential self-regulatory failure.',
-    doi: '10.1037/0033-2909.133.1.65',
-    abstract: null,
-    authors: ['Piers Steel'],
-    publication_year: 2007,
-    publication_name: 'Psychological Bulletin',
-    source_url: 'https://doi.org/10.1037/0033-2909.133.1.65',
-    metadata: { seeded: true },
-  },
-  {
-    id: 'paper-sirois-pychyl-2013',
-    content_id: DEFAULT_CONTENT_ID,
-    title: 'Procrastination and the Priority of Short-Term Mood Regulation: Consequences for Future Self',
-    doi: '10.1111/spc3.12011',
-    abstract: null,
-    authors: ['Fuschia M. Sirois', 'Timothy A. Pychyl'],
-    publication_year: 2013,
-    publication_name: 'Social and Personality Psychology Compass',
-    source_url: 'https://doi.org/10.1111/spc3.12011',
-    metadata: { seeded: true },
-  },
-  {
-    id: 'paper-tice-baumeister-1997',
-    content_id: DEFAULT_CONTENT_ID,
-    title: 'Longitudinal Study of Procrastination, Performance, Stress, and Health: The Costs and Benefits of Dawdling',
-    doi: '10.1111/j.1467-9280.1997.tb00460.x',
-    abstract:
-      'College students who procrastinate experience lower stress and less illness early in the semester but higher stress, higher illness, and lower grades overall. Procrastination reflects self-regulation failure with short-term emotional relief.',
-    authors: ['Dianne M. Tice', 'Roy F. Baumeister'],
-    publication_year: 1997,
-    publication_name: 'Psychological Science',
-    source_url: 'https://doi.org/10.1111/j.1467-9280.1997.tb00460.x',
-    metadata: { seeded: true },
-  },
-  {
-    id: 'paper-eckert-2016',
-    content_id: DEFAULT_CONTENT_ID,
-    title: 'Overcoming procrastination: Enhancing emotion regulation skills reduces procrastination',
-    doi: '10.1016/j.lindif.2016.10.001',
-    abstract: null,
-    authors: ['Marcus Eckert', 'David D. Ebert', 'Dirk Lehr', 'Bernhard Sieland', 'Matthias Berking'],
-    publication_year: 2016,
-    publication_name: 'Learning and Individual Differences',
-    source_url: 'https://doi.org/10.1016/j.lindif.2016.10.001',
-    metadata: { seeded: true },
-  },
-];
-
-const mockEvaluations = new Map<string, ResearchEvaluation>(
-  mockPapers.map((p) => [
-    p.id,
+function createInitialMockQueue(): ContentQueueItem[] {
+  return [
     {
-      paper_id: p.id,
-      screening_status: 'pending',
-      relevance_score: null,
-      screening_reason: null,
-      evaluator_version: null,
-      evaluated_at: null,
+      id: DEFAULT_CONTENT_ID,
+      topic: 'Procrastination, Emotion Regulation & Temporal Motivation',
+      status: 'queued',
+      research_notes: null,
+      error_message: null,
+      created_at: new Date().toISOString(),
     },
-  ]),
-);
+  ];
+}
+
+function createInitialMockPapers(): ResearchPaper[] {
+  return [
+    {
+      id: 'paper-steel-2007',
+      content_id: DEFAULT_CONTENT_ID,
+      title: 'The nature of procrastination: A meta-analytic and theoretical review of quintessential self-regulatory failure.',
+      doi: '10.1037/0033-2909.133.1.65',
+      abstract: null,
+      authors: ['Piers Steel'],
+      publication_year: 2007,
+      publication_name: 'Psychological Bulletin',
+      source_url: 'https://doi.org/10.1037/0033-2909.133.1.65',
+      metadata: { seeded: true },
+    },
+    {
+      id: 'paper-sirois-pychyl-2013',
+      content_id: DEFAULT_CONTENT_ID,
+      title: 'Procrastination and the Priority of Short-Term Mood Regulation: Consequences for Future Self',
+      doi: '10.1111/spc3.12011',
+      abstract: null,
+      authors: ['Fuschia M. Sirois', 'Timothy A. Pychyl'],
+      publication_year: 2013,
+      publication_name: 'Social and Personality Psychology Compass',
+      source_url: 'https://doi.org/10.1111/spc3.12011',
+      metadata: { seeded: true },
+    },
+    {
+      id: 'paper-tice-baumeister-1997',
+      content_id: DEFAULT_CONTENT_ID,
+      title: 'Longitudinal Study of Procrastination, Performance, Stress, and Health: The Costs and Benefits of Dawdling',
+      doi: '10.1111/j.1467-9280.1997.tb00460.x',
+      abstract:
+        'College students who procrastinate experience lower stress and less illness early in the semester but higher stress, higher illness, and lower grades overall. Procrastination reflects self-regulation failure with short-term emotional relief.',
+      authors: ['Dianne M. Tice', 'Roy F. Baumeister'],
+      publication_year: 1997,
+      publication_name: 'Psychological Science',
+      source_url: 'https://doi.org/10.1111/j.1467-9280.1997.tb00460.x',
+      metadata: { seeded: true },
+    },
+    {
+      id: 'paper-eckert-2016',
+      content_id: DEFAULT_CONTENT_ID,
+      title: 'Overcoming procrastination: Enhancing emotion regulation skills reduces procrastination',
+      doi: '10.1016/j.lindif.2016.10.001',
+      abstract: null,
+      authors: ['Marcus Eckert', 'David D. Ebert', 'Dirk Lehr', 'Bernhard Sieland', 'Matthias Berking'],
+      publication_year: 2016,
+      publication_name: 'Learning and Individual Differences',
+      source_url: 'https://doi.org/10.1016/j.lindif.2016.10.001',
+      metadata: { seeded: true },
+    },
+  ];
+}
+
+function createInitialMockEvaluations(papers: ResearchPaper[]): Map<string, ResearchEvaluation> {
+  return new Map(
+    papers.map((p) => [
+      p.id,
+      {
+        paper_id: p.id,
+        screening_status: 'pending',
+        relevance_score: null,
+        screening_reason: null,
+        evaluator_version: null,
+        evaluated_at: null,
+      },
+    ]),
+  );
+}
+
+// In-memory store used when Supabase env vars are not provided
+const mockQueue: ContentQueueItem[] = createInitialMockQueue();
+const mockSources: ResearchSource[] = [];
+const mockPapers: ResearchPaper[] = createInitialMockPapers();
+const mockEvaluations = createInitialMockEvaluations(mockPapers);
+
+export function resetMockStoreForTests(): void {
+  mockQueue.splice(0, mockQueue.length, ...createInitialMockQueue());
+  mockSources.splice(0, mockSources.length);
+  mockPapers.splice(0, mockPapers.length, ...createInitialMockPapers());
+  mockEvaluations.clear();
+  for (const [key, val] of createInitialMockEvaluations(mockPapers)) {
+    mockEvaluations.set(key, val);
+  }
+}
 
 export const store = {
   async listQueue(): Promise<ContentQueueItem[]> {
