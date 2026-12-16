@@ -3,19 +3,19 @@ import {
   PUBLIC_HEADERS,
   cleanText,
   fetchJsonWithTimeout,
-  isRelevantToProcrastination,
+  isRelevantToTopic,
   normalizeDoi,
   reconstructOpenAlexAbstract,
   sleep,
 } from './textUtils.js';
+import {
+  DEFAULT_TOPIC_PROFILE_ID,
+  TOPIC_PROFILES,
+  TopicEvaluationProfile,
+  resolveTopicProfile,
+} from './topicProfiles.js';
 
-export const DEFAULT_SEARCH_PHRASES = [
-  'procrastination and self-regulation',
-  'procrastination and emotion regulation',
-  'procrastination and temporal motivation theory',
-  'procrastination and task aversiveness',
-  'procrastination and decision making',
-];
+export const DEFAULT_SEARCH_PHRASES = TOPIC_PROFILES[DEFAULT_TOPIC_PROFILE_ID].searchPhrases;
 
 export const DEFAULT_RESULTS_PER_SEARCH = 10;
 
@@ -47,6 +47,8 @@ interface CrossrefItem {
 export interface CollectResearchResult {
   topicId: string;
   topic: string;
+  profileId: string;
+  profileDisplayName: string;
   openalexChecked: number;
   openalexSaved: number;
   crossrefChecked: number;
@@ -60,6 +62,7 @@ export interface CollectResearchResult {
 
 async function collectOpenAlex(
   contentId: string,
+  profile: TopicEvaluationProfile,
   seenDois: Set<string>,
   searchPhrases: string[],
   resultsPerSearch: number,
@@ -93,7 +96,14 @@ async function collectOpenAlex(
       const title = cleanText(item.title);
       const abstract = reconstructOpenAlexAbstract(item.abstract_inverted_index);
 
-      if (!isRelevantToProcrastination(title, abstract)) {
+      if (
+        !isRelevantToTopic(
+          title,
+          abstract,
+          profile.primarySearchTerms,
+          profile.excludedTerms ?? [],
+        )
+      ) {
         continue;
       }
 
@@ -137,6 +147,7 @@ async function collectOpenAlex(
           work_type: item.type,
           cited_by_count: item.cited_by_count,
           search_phrase: phrase,
+          topic_profile_id: profile.id,
           abstract: abstract || null,
         },
       });
@@ -156,6 +167,7 @@ async function collectOpenAlex(
 
 async function collectCrossref(
   contentId: string,
+  profile: TopicEvaluationProfile,
   seenDois: Set<string>,
   searchPhrases: string[],
   resultsPerSearch: number,
@@ -190,7 +202,14 @@ async function collectCrossref(
       const title = cleanText(item.title);
       const abstract = cleanText(item.abstract);
 
-      if (!isRelevantToProcrastination(title, abstract)) {
+      if (
+        !isRelevantToTopic(
+          title,
+          abstract,
+          profile.primarySearchTerms,
+          profile.excludedTerms ?? [],
+        )
+      ) {
         continue;
       }
 
@@ -235,6 +254,7 @@ async function collectCrossref(
           work_type: item.type,
           publisher: item.publisher,
           search_phrase: phrase,
+          topic_profile_id: profile.id,
           abstract: abstract || null,
         },
       });
@@ -254,9 +274,17 @@ async function collectCrossref(
 
 export async function runCollectResearch(options?: {
   contentId?: string;
+  profileId?: string;
+  customProfile?: TopicEvaluationProfile;
   searchPhrases?: string[];
   resultsPerSearch?: number;
 }): Promise<CollectResearchResult | null> {
+  // Validate explicit profile overrides before touching queue state
+  const explicitProfile =
+    options?.profileId !== undefined || options?.customProfile !== undefined
+      ? resolveTopicProfile(options?.profileId, options?.customProfile)
+      : null;
+
   const logs: string[] = [];
   const topicRecord = await store.getNextTopic(options?.contentId);
 
@@ -265,14 +293,19 @@ export async function runCollectResearch(options?: {
     return null;
   }
 
+  const profile =
+    explicitProfile ??
+    resolveTopicProfile(topicRecord.topic_profile_id ?? DEFAULT_TOPIC_PROFILE_ID);
+
   const searchPhrases =
     options?.searchPhrases && options.searchPhrases.length > 0
       ? options.searchPhrases
-      : DEFAULT_SEARCH_PHRASES;
+      : profile.searchPhrases;
   const resultsPerSearch = options?.resultsPerSearch ?? DEFAULT_RESULTS_PER_SEARCH;
 
   logs.push(`Researching topic: ${topicRecord.topic}`);
   logs.push(`Content ID: ${topicRecord.id}`);
+  logs.push(`Topic profile: ${profile.id} (${profile.displayName})`);
 
   await store.updateTopic(topicRecord.id, {
     status: 'researching',
@@ -290,6 +323,7 @@ export async function runCollectResearch(options?: {
     try {
       const oa = await collectOpenAlex(
         topicRecord.id,
+        profile,
         seenDois,
         searchPhrases,
         resultsPerSearch,
@@ -306,6 +340,7 @@ export async function runCollectResearch(options?: {
     try {
       const cr = await collectCrossref(
         topicRecord.id,
+        profile,
         seenDois,
         searchPhrases,
         resultsPerSearch,
@@ -324,15 +359,21 @@ export async function runCollectResearch(options?: {
     }
 
     const totalSaved = openalexSaved + crossrefSaved;
+    const screeningNote =
+      profile.id === DEFAULT_TOPIC_PROFILE_ID
+        ? 'Records were screened for procrastination-related title or abstract text. '
+        : `Records were screened for ${profile.displayName.toLowerCase()}-related title or abstract text (profile: ${profile.id}). `;
+
     let notes =
       'Focused academic source discovery completed.\n' +
+      `Topic profile: ${profile.displayName} (${profile.id})\n` +
       `OpenAlex records checked: ${openalexChecked}\n` +
       `OpenAlex records saved: ${openalexSaved}\n` +
       `Crossref records checked: ${crossrefChecked}\n` +
       `Crossref records saved: ${crossrefSaved}\n` +
       `Total records saved or submitted: ${totalSaved}\n` +
       `Unique DOI values encountered: ${seenDois.size}\n\n` +
-      'Records were screened for procrastination-related title or abstract text. ' +
+      screeningNote +
       'Some records may still need manual relevance review. ' +
       'Metadata and abstracts are not proof that a paper supports a particular claim.\n';
 
@@ -351,6 +392,8 @@ export async function runCollectResearch(options?: {
     return {
       topicId: topicRecord.id,
       topic: topicRecord.topic,
+      profileId: profile.id,
+      profileDisplayName: profile.displayName,
       openalexChecked,
       openalexSaved,
       crossrefChecked,

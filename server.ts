@@ -19,6 +19,12 @@ import {
   isSupabaseConfigured,
   store,
 } from './src/server/store.js';
+import {
+  DEFAULT_TOPIC_PROFILE_ID,
+  TopicProfileError,
+  listTopicProfiles,
+  resolveTopicProfile,
+} from './src/server/topicProfiles.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -68,6 +74,8 @@ export function createApp(options?: { config?: ServerConfig; registerFallbacks?:
         defaultContentId: DEFAULT_CONTENT_ID,
         supabaseConfigured: isSupabaseConfigured(),
         defaultSearchPhrases: DEFAULT_SEARCH_PHRASES,
+        defaultTopicProfileId: DEFAULT_TOPIC_PROFILE_ID,
+        topicProfiles: listTopicProfiles(),
         relatedConcepts: Object.keys(RELATED_CONCEPTS),
         queue,
         sources,
@@ -85,9 +93,19 @@ export function createApp(options?: { config?: ServerConfig; registerFallbacks?:
       if (!topic) {
         return res.status(400).json({ error: 'Topic is required.' });
       }
-      const created = await store.createQueueTopic(topic);
+      const rawProfileId =
+        req.body?.profileId ?? req.body?.topicId ?? req.body?.topicProfileId;
+      const profileId =
+        rawProfileId !== undefined
+          ? resolveTopicProfile(rawProfileId).id
+          : DEFAULT_TOPIC_PROFILE_ID;
+
+      const created = await store.createQueueTopic(topic, profileId);
       return res.status(201).json(created);
     } catch (error) {
+      if (error instanceof TopicProfileError) {
+        return res.status(error.statusCode).json({ error: error.message });
+      }
       const msg = error instanceof Error ? error.message : 'Failed to create topic';
       return res.status(500).json({ error: msg });
     }
@@ -99,6 +117,11 @@ export function createApp(options?: { config?: ServerConfig; registerFallbacks?:
         typeof req.body?.contentId === 'string' && req.body.contentId.trim()
           ? req.body.contentId.trim()
           : undefined;
+      const profileId =
+        req.body?.profileId !== undefined
+          ? req.body.profileId
+          : req.body?.topicId;
+      const customProfile = req.body?.customProfile;
       const searchPhrases = Array.isArray(req.body?.searchPhrases)
         ? req.body.searchPhrases
             .map((s: unknown) => String(s).trim())
@@ -113,6 +136,8 @@ export function createApp(options?: { config?: ServerConfig; registerFallbacks?:
 
       const result = await runCollectResearch({
         contentId,
+        profileId,
+        customProfile,
         searchPhrases,
         resultsPerSearch,
       });
@@ -123,6 +148,9 @@ export function createApp(options?: { config?: ServerConfig; registerFallbacks?:
 
       return res.json(result);
     } catch (error) {
+      if (error instanceof TopicProfileError) {
+        return res.status(error.statusCode).json({ error: error.message });
+      }
       const msg = error instanceof Error ? error.message : 'Research collection failed';
       return res.status(500).json({ error: msg });
     }
@@ -163,9 +191,25 @@ export function createApp(options?: { config?: ServerConfig; registerFallbacks?:
           ? req.body.contentId.trim()
           : DEFAULT_CONTENT_ID;
       const reevaluateAll = Boolean(req.body?.reevaluateAll);
-      const result = await runEvaluateResearch({ contentId, reevaluateAll });
+      const profileId =
+        req.body?.profileId !== undefined
+          ? req.body.profileId
+          : req.body?.topicId;
+      const customProfile = req.body?.customProfile;
+      const evaluatorVersion = req.body?.evaluatorVersion;
+
+      const result = await runEvaluateResearch({
+        contentId,
+        reevaluateAll,
+        profileId,
+        customProfile,
+        evaluatorVersion,
+      });
       return res.json(result);
     } catch (error) {
+      if (error instanceof TopicProfileError) {
+        return res.status(error.statusCode).json({ error: error.message });
+      }
       const msg = error instanceof Error ? error.message : 'Research evaluation failed';
       return res.status(500).json({ error: msg });
     }

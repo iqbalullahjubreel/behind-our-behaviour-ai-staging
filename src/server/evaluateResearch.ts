@@ -4,38 +4,34 @@ import {
   ResearchPaper,
   store,
 } from './store.js';
+import { escapeRegExp } from './textUtils.js';
+import {
+  DEFAULT_TOPIC_PROFILE_ID,
+  PROCRASTINATION_RELATED_CONCEPTS,
+  TopicEvaluationProfile,
+  TopicProfileError,
+  resolveTopicProfile,
+  validateTopicProfile,
+} from './topicProfiles.js';
 
 export const EVALUATOR_VERSION = 'rule-based-v1';
+export const EVALUATOR_VERSION_V2 = 'topic-configurable-v2';
 
-export const RELATED_CONCEPTS: Record<string, string[]> = {
-  emotion_regulation: [
-    'emotion regulation',
-    'emotional regulation',
-    'emotion regulation difficulties',
-  ],
-  self_regulation: ['self-regulation', 'self regulation', 'self-regulatory'],
-  task_aversiveness: ['task aversiveness', 'aversive task'],
-  motivation: ['temporal motivation', 'motivation theory', 'motivation'],
-  self_control: ['self-control', 'self control'],
-  decision_making: ['decision making', 'decision-making'],
-  goal_pursuit: ['goal pursuit', 'goal setting', 'goal achievement'],
-  delay_discounting: ['delay discounting', 'temporal discounting'],
-  academic_behaviour: [
-    'academic performance',
-    'academic achievement',
-    'academic behaviour',
-    'academic behavior',
-  ],
-  adhd: ['adhd', 'attention deficit'],
-};
+export type EvaluatorVersion = typeof EVALUATOR_VERSION | typeof EVALUATOR_VERSION_V2;
+
+// Preserved immutable concept map for rule-based-v1
+export const RELATED_CONCEPTS: Record<string, string[]> = PROCRASTINATION_RELATED_CONCEPTS;
 
 export interface EvaluateResearchResult {
   contentId: string;
+  evaluatorVersion: EvaluatorVersion;
+  profileId: string;
   newEvaluations: number;
   relevant: number;
   uncertain: number;
   irrelevant: number;
   skipped: number;
+  preservedHistorical: number;
   results: ResearchEvaluation[];
   logs: string[];
 }
@@ -49,16 +45,23 @@ function containsProcrastination(text: string): boolean {
   return /\bprocrastinat\w*\b/.test(text);
 }
 
-export function findRelatedConcepts(text: string): string[] {
+export function findRelatedConcepts(
+  text: string,
+  conceptMap: Record<string, string[]> = RELATED_CONCEPTS,
+): string[] {
   const found: string[] = [];
-  for (const [concept, phrases] of Object.entries(RELATED_CONCEPTS)) {
-    if (phrases.some((phrase) => text.includes(phrase))) {
+  for (const [concept, phrases] of Object.entries(conceptMap)) {
+    if (phrases.some((phrase) => text.includes(phrase.toLowerCase()))) {
       found.push(concept);
     }
   }
   return found;
 }
 
+/**
+ * Immutable v1 procrastination evaluator (`rule-based-v1`).
+ * Preserved unchanged for historical compatibility.
+ */
 export function evaluatePaper(paper: ResearchPaper): ResearchEvaluation {
   const title = normalizeText(paper.title);
   const abstract = normalizeText(paper.abstract);
@@ -66,7 +69,7 @@ export function evaluatePaper(paper: ResearchPaper): ResearchEvaluation {
 
   const titleMentionsTopic = containsProcrastination(title);
   const abstractMentionsTopic = containsProcrastination(abstract);
-  const relatedConcepts = findRelatedConcepts(combinedText);
+  const relatedConcepts = findRelatedConcepts(combinedText, RELATED_CONCEPTS);
 
   let score = 0;
   let status: 'relevant' | 'uncertain' | 'irrelevant' = 'uncertain';
@@ -125,14 +128,169 @@ export function evaluatePaper(paper: ResearchPaper): ResearchEvaluation {
   };
 }
 
+function countTermMatches(text: string, terms: string[]): number {
+  if (!text) return 0;
+  let total = 0;
+  for (const term of terms) {
+    const clean = term.trim().toLowerCase();
+    if (!clean) continue;
+    const pattern = new RegExp(`\\b${escapeRegExp(clean)}\\w*\\b`, 'g');
+    const matches = text.match(pattern);
+    if (matches) total += matches.length;
+  }
+  return total;
+}
+
+function findExcludedMatches(text: string, excludedTerms: string[] = []): string[] {
+  if (!text || excludedTerms.length === 0) return [];
+  const matched: string[] = [];
+  for (const term of excludedTerms) {
+    const clean = term.trim().toLowerCase();
+    if (clean && text.includes(clean)) {
+      matched.push(term.trim());
+    }
+  }
+  return matched;
+}
+
+/**
+ * Topic-configurable v2 evaluator (`topic-configurable-v2`).
+ * Transparent, deterministic keyword/concept screening (not scientific validation).
+ */
+export function evaluatePaperWithProfile(
+  paper: ResearchPaper,
+  profileInput: TopicEvaluationProfile,
+): ResearchEvaluation {
+  const profile = validateTopicProfile(profileInput);
+  const title = normalizeText(paper.title);
+  const abstract = normalizeText(paper.abstract);
+  const combinedText = `${title} ${abstract}`;
+
+  const hasAbstract = abstract.length > 0;
+  const isShortAbstract = hasAbstract && abstract.length < profile.minimumAbstractLength;
+  const hasAdequateAbstract = hasAbstract && abstract.length >= profile.minimumAbstractLength;
+
+  const excludedMatches = findExcludedMatches(combinedText, profile.excludedTerms);
+  if (excludedMatches.length > 0) {
+    return {
+      paper_id: paper.id,
+      screening_status: 'irrelevant',
+      relevance_score: 5,
+      screening_reason:
+        `[${profile.displayName}] Excluded term(s) matched (${excludedMatches.join(', ')}). ` +
+        'Screened out by topic profile rules; keyword screening is not scientific validation.',
+      evaluator_version: EVALUATOR_VERSION_V2,
+      evaluated_at: new Date().toISOString(),
+    };
+  }
+
+  const titlePrimaryMatches = countTermMatches(title, profile.primarySearchTerms);
+  const abstractPrimaryMatches = countTermMatches(abstract, profile.primarySearchTerms);
+  const relatedConcepts = findRelatedConcepts(
+    combinedText,
+    profile.relatedPsychologicalConcepts,
+  );
+
+  let score = 0;
+  let status: 'relevant' | 'uncertain' | 'irrelevant' = 'uncertain';
+  let reason = '';
+
+  if (titlePrimaryMatches > 0) {
+    score = 65;
+    if (hasAdequateAbstract) {
+      score += 20;
+      score += Math.min(relatedConcepts.length * 3, 15);
+      status = 'relevant';
+      reason =
+        `[${profile.displayName}] Title matches primary topic terms and an abstract meeting the ${profile.minimumAbstractLength}-character minimum is available ` +
+        `(${relatedConcepts.length} related concept(s) matched). Preliminary keyword screening only; not scientific validation.`;
+    } else if (isShortAbstract) {
+      score += 5 + Math.min(relatedConcepts.length * 2, 10);
+      status = 'uncertain';
+      reason =
+        `[${profile.displayName}] Title matches primary topic terms, but the abstract is below the ${profile.minimumAbstractLength}-character minimum and requires manual review.`;
+    } else {
+      status = 'uncertain';
+      reason =
+        `[${profile.displayName}] Title matches primary topic terms, but no abstract is available. Further evaluation is required.`;
+    }
+  } else if (abstractPrimaryMatches > 0) {
+    score = 45 + Math.min(abstractPrimaryMatches * 5, 25) + Math.min(relatedConcepts.length * 3, 15);
+    if (isShortAbstract) {
+      score = Math.min(score, 60);
+      status = 'uncertain';
+      reason =
+        `[${profile.displayName}] Primary topic term appears in a short abstract (< ${profile.minimumAbstractLength} chars). Needs fuller context before acceptance.`;
+    } else {
+      score = Math.min(score, 85);
+      status = score >= 65 ? 'relevant' : 'uncertain';
+      reason =
+        `[${profile.displayName}] Primary topic term appears in the abstract (${abstractPrimaryMatches} match(es)) with ${relatedConcepts.length} related concept(s). Preliminary screening only; requires closer review.`;
+    }
+  } else if (relatedConcepts.length >= 2) {
+    score = Math.min(35 + relatedConcepts.length * 7, hasAdequateAbstract ? 60 : 50);
+    status = 'uncertain';
+    reason =
+      `[${profile.displayName}] Paper discusses ${relatedConcepts.length} related psychological concepts (${relatedConcepts.join(', ')}) without explicit primary topic terms. Manual verification needed.`;
+  } else if (relatedConcepts.length === 1) {
+    score = 25;
+    status = 'uncertain';
+    reason =
+      `[${profile.displayName}] Paper contains one related concept (${relatedConcepts[0]}) without explicit primary topic terms. Do not reject without further review.`;
+  } else {
+    score = 5;
+    status = 'irrelevant';
+    reason =
+      `[${profile.displayName}] Neither primary topic terms nor configured related concepts were detected. Preliminary keyword screening decision.`;
+  }
+
+  if (!hasAbstract) {
+    reason += ' Abstract unavailable.';
+  } else if (isShortAbstract) {
+    reason += ` Abstract shorter than minimum length (${profile.minimumAbstractLength} chars).`;
+  }
+
+  return {
+    paper_id: paper.id,
+    screening_status: status,
+    relevance_score: Math.min(score, 100),
+    screening_reason: reason,
+    evaluator_version: EVALUATOR_VERSION_V2,
+    evaluated_at: new Date().toISOString(),
+  };
+}
+
 export async function runEvaluateResearch(options?: {
   contentId?: string;
   reevaluateAll?: boolean;
+  profileId?: string;
+  customProfile?: TopicEvaluationProfile;
+  evaluatorVersion?: EvaluatorVersion;
 }): Promise<EvaluateResearchResult> {
   const contentId = options?.contentId || DEFAULT_CONTENT_ID;
   const reevaluateAll = options?.reevaluateAll ?? false;
-  const logs: string[] = [];
 
+  if (
+    options?.evaluatorVersion !== undefined &&
+    options.evaluatorVersion !== EVALUATOR_VERSION &&
+    options.evaluatorVersion !== EVALUATOR_VERSION_V2
+  ) {
+    throw new TopicProfileError(
+      `Invalid evaluatorVersion "${String(options.evaluatorVersion)}". Expected "${EVALUATOR_VERSION}" or "${EVALUATOR_VERSION_V2}".`,
+    );
+  }
+
+  const hasExplicitProfile =
+    options?.profileId !== undefined || options?.customProfile !== undefined;
+
+  const profile = resolveTopicProfile(options?.profileId, options?.customProfile);
+
+  const evaluatorVersion: EvaluatorVersion =
+    options?.evaluatorVersion ??
+    (hasExplicitProfile ? EVALUATOR_VERSION_V2 : EVALUATOR_VERSION);
+
+  const logs: string[] = [];
+  logs.push(`Evaluator: ${evaluatorVersion} (profile: ${profile.id})`);
   logs.push('Loading research papers...');
   const papers = await store.listPapers(contentId);
   logs.push(`Research papers loaded: ${papers.length}`);
@@ -140,11 +298,14 @@ export async function runEvaluateResearch(options?: {
   if (papers.length === 0) {
     return {
       contentId,
+      evaluatorVersion,
+      profileId: profile.id,
       newEvaluations: 0,
       relevant: 0,
       uncertain: 0,
       irrelevant: 0,
       skipped: 0,
+      preservedHistorical: 0,
       results: [],
       logs,
     };
@@ -152,19 +313,38 @@ export async function runEvaluateResearch(options?: {
 
   logs.push('Loading existing evaluation records...');
   const existingList = await store.listEvaluations();
-  const existingMap = new Map(existingList.map((e) => [e.paper_id, e.screening_status]));
+  const existingMap = new Map(existingList.map((e) => [e.paper_id, e]));
 
   const results: ResearchEvaluation[] = [];
   let skipped = 0;
+  let preservedHistorical = 0;
 
   for (const paper of papers) {
-    const currentStatus = existingMap.get(paper.id) ?? 'pending';
+    const existing = existingMap.get(paper.id);
+    const currentStatus = existing?.screening_status ?? 'pending';
+
+    // Preserve historical rule-based-v1 records when running topic-configurable-v2
+    if (
+      evaluatorVersion === EVALUATOR_VERSION_V2 &&
+      existing?.evaluator_version === EVALUATOR_VERSION &&
+      currentStatus !== 'pending'
+    ) {
+      skipped += 1;
+      preservedHistorical += 1;
+      logs.push(`Preserved historical ${EVALUATOR_VERSION} evaluation for "${paper.title}"`);
+      continue;
+    }
+
     if (!reevaluateAll && currentStatus !== 'pending') {
       skipped += 1;
       continue;
     }
 
-    const result = evaluatePaper(paper);
+    const result =
+      evaluatorVersion === EVALUATOR_VERSION_V2
+        ? evaluatePaperWithProfile(paper, profile)
+        : evaluatePaper(paper);
+
     results.push(result);
     logs.push(
       `[${result.screening_status.toUpperCase()}] ${paper.title || 'Untitled'} (${result.relevance_score}/100)`,
@@ -192,11 +372,14 @@ export async function runEvaluateResearch(options?: {
 
   return {
     contentId,
+    evaluatorVersion,
+    profileId: profile.id || DEFAULT_TOPIC_PROFILE_ID,
     newEvaluations: results.length,
     relevant: counts.relevant,
     uncertain: counts.uncertain,
     irrelevant: counts.irrelevant,
     skipped,
+    preservedHistorical,
     results,
     logs,
   };

@@ -88,9 +88,34 @@ export function normalizeTitle(value: unknown): string {
   return alnum.trim().replace(/\s+/g, ' ');
 }
 
-export function isRelevantToProcrastination(title: string, abstract: string): boolean {
+export function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function isRelevantToTopic(
+  title: string,
+  abstract: string,
+  primarySearchTerms: string[],
+  excludedTerms: string[] = [],
+): boolean {
   const searchable = `${title} ${abstract}`.toLowerCase();
-  return searchable.includes('procrastinat');
+
+  for (const excluded of excludedTerms) {
+    const cleanExcluded = excluded.trim().toLowerCase();
+    if (cleanExcluded && searchable.includes(cleanExcluded)) {
+      return false;
+    }
+  }
+
+  return primarySearchTerms.some((term) => {
+    const cleanTerm = term.trim().toLowerCase();
+    if (!cleanTerm) return false;
+    return searchable.includes(cleanTerm);
+  });
+}
+
+export function isRelevantToProcrastination(title: string, abstract: string): boolean {
+  return isRelevantToTopic(title, abstract, ['procrastinat']);
 }
 
 export async function fetchJsonWithTimeout<T = unknown>(

@@ -19,10 +19,21 @@ type ScreeningStatus = 'pending' | 'relevant' | 'uncertain' | 'irrelevant';
 interface ContentQueueItem {
   id: string;
   topic: string;
+  topic_profile_id?: string;
   status: 'queued' | 'researching' | 'completed' | 'failed';
   research_notes: string | null;
   error_message: string | null;
   created_at: string;
+}
+
+interface TopicProfileSummary {
+  id: string;
+  displayName: string;
+  primarySearchTerms: string[];
+  relatedPsychologicalConcepts: Record<string, string[]>;
+  searchPhrases: string[];
+  minimumAbstractLength: number;
+  excludedTerms?: string[];
 }
 
 interface ResearchEvaluation {
@@ -53,6 +64,8 @@ interface AppState {
   defaultContentId: string;
   supabaseConfigured: boolean;
   defaultSearchPhrases: string[];
+  defaultTopicProfileId?: string;
+  topicProfiles?: TopicProfileSummary[];
   relatedConcepts: string[];
   queue: ContentQueueItem[];
   papers: ResearchPaper[];
@@ -69,6 +82,7 @@ export default function App() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const [newTopic, setNewTopic] = useState('');
+  const [selectedProfileId, setSelectedProfileId] = useState<string>('procrastination');
   const [addingTopic, setAddingTopic] = useState(false);
 
   const [searchPhrasesInput, setSearchPhrasesInput] = useState('');
@@ -85,14 +99,21 @@ export default function App() {
     try {
       const qs = contentId ? `?contentId=${encodeURIComponent(contentId)}` : '';
       const response = await fetch(`/api/state${qs}`);
-      const data = await response.json();
+      const data: AppState & { error?: string } = await response.json();
       if (!response.ok) {
         throw new Error(data.error || 'Unable to load research state.');
       }
       setState(data);
       setSelectedContentId(data.activeContentId);
+      const currentItem = data.queue.find((q) => q.id === data.activeContentId);
+      const itemProfileId =
+        currentItem?.topic_profile_id || data.defaultTopicProfileId || 'procrastination';
+      setSelectedProfileId(itemProfileId);
+      const matchingProfile = data.topicProfiles?.find((p) => p.id === itemProfileId);
       setSearchPhrasesInput((prev) =>
-        prev ? prev : (data.defaultSearchPhrases ?? []).join('\n'),
+        prev
+          ? prev
+          : (matchingProfile?.searchPhrases ?? data.defaultSearchPhrases ?? []).join('\n'),
       );
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Unable to load research state.');
@@ -152,6 +173,22 @@ export default function App() {
     });
   }, [state, filterStatus, searchQuery]);
 
+  const activeProfile = useMemo(
+    () =>
+      state?.topicProfiles?.find((p) => p.id === selectedProfileId) ??
+      state?.topicProfiles?.[0] ??
+      null,
+    [state, selectedProfileId],
+  );
+
+  function handleProfileChange(nextProfileId: string) {
+    setSelectedProfileId(nextProfileId);
+    const matched = state?.topicProfiles?.find((p) => p.id === nextProfileId);
+    if (matched) {
+      setSearchPhrasesInput(matched.searchPhrases.join('\n'));
+    }
+  }
+
   async function handleAddTopic(e: FormEvent) {
     e.preventDefault();
     const trimmed = newTopic.trim();
@@ -162,7 +199,7 @@ export default function App() {
       const response = await fetch('/api/queue', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ topic: trimmed }),
+        body: JSON.stringify({ topic: trimmed, profileId: selectedProfileId }),
       });
       const data = await response.json();
       if (!response.ok) {
@@ -196,6 +233,7 @@ export default function App() {
           .filter(Boolean);
         payload = {
           ...payload,
+          profileId: selectedProfileId,
           searchPhrases: phrases,
           resultsPerSearch,
         };
@@ -205,7 +243,10 @@ export default function App() {
         endpoint = '/api/pipeline/recover';
       } else if (stage === 'evaluate') {
         endpoint = '/api/pipeline/evaluate';
-        payload = { ...payload, reevaluateAll };
+        payload =
+          selectedProfileId && selectedProfileId !== 'procrastination'
+            ? { ...payload, reevaluateAll, profileId: selectedProfileId }
+            : { ...payload, reevaluateAll };
       }
 
       const response = await fetch(endpoint, {
@@ -220,7 +261,7 @@ export default function App() {
 
       if (stage === 'collect') {
         setStageSummary(
-          `Collection complete: checked ${data.openalexChecked} OpenAlex and ${data.crossrefChecked} Crossref works; saved ${data.totalSaved} new records.`,
+          `Collection complete (${data.profileDisplayName ?? selectedProfileId}): checked ${data.openalexChecked} OpenAlex and ${data.crossrefChecked} Crossref works; saved ${data.totalSaved} new records.`,
         );
       } else if (stage === 'enrich') {
         setStageSummary(
@@ -232,7 +273,7 @@ export default function App() {
         );
       } else if (stage === 'evaluate') {
         setStageSummary(
-          `Evaluation complete: ${data.newEvaluations} scored (${data.relevant} relevant, ${data.uncertain} uncertain, ${data.irrelevant} irrelevant, ${data.skipped} skipped).`,
+          `Evaluation complete (${data.evaluatorVersion ?? 'rule-based-v1'} / ${data.profileId ?? selectedProfileId}): ${data.newEvaluations} scored (${data.relevant} relevant, ${data.uncertain} uncertain, ${data.irrelevant} irrelevant, ${data.skipped} skipped).`,
         );
       }
 
@@ -293,29 +334,58 @@ export default function App() {
         {/* Topic Selector & Overview */}
         <section className="rounded-lg border border-stone-200 bg-white p-5">
           <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
-            <div className="flex-1">
-              <label
-                htmlFor="topic-select"
-                className="block text-xs font-semibold tracking-wide text-stone-500 uppercase"
-              >
-                Active Content Queue Topic
-              </label>
-              <select
-                id="topic-select"
-                value={selectedContentId}
-                onChange={(e) => {
-                  const id = e.target.value;
-                  setSelectedContentId(id);
-                  void loadState(id);
-                }}
-                className="mt-1.5 w-full max-w-xl rounded-md border border-stone-300 bg-white px-3 py-2 text-sm font-medium text-stone-900 focus:border-stone-700 focus:outline-none"
-              >
-                {(state?.queue ?? []).map((item) => (
-                  <option key={item.id} value={item.id}>
-                    {item.topic} ({item.status})
-                  </option>
-                ))}
-              </select>
+            <div className="flex flex-1 flex-col gap-3 sm:flex-row sm:items-end">
+              <div className="flex-1">
+                <label
+                  htmlFor="topic-select"
+                  className="block text-xs font-semibold tracking-wide text-stone-500 uppercase"
+                >
+                  Active Content Queue Topic
+                </label>
+                <select
+                  id="topic-select"
+                  value={selectedContentId}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    setSelectedContentId(id);
+                    const nextItem = state?.queue.find((q) => q.id === id);
+                    if (nextItem?.topic_profile_id) {
+                      handleProfileChange(nextItem.topic_profile_id);
+                    }
+                    void loadState(id);
+                  }}
+                  className="mt-1.5 w-full rounded-md border border-stone-300 bg-white px-3 py-2 text-sm font-medium text-stone-900 focus:border-stone-700 focus:outline-none"
+                >
+                  {(state?.queue ?? []).map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {item.topic} ({item.status})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {(state?.topicProfiles?.length ?? 0) > 0 && (
+                <div className="w-full sm:w-56">
+                  <label
+                    htmlFor="profile-select"
+                    className="block text-xs font-semibold tracking-wide text-stone-500 uppercase"
+                  >
+                    Topic Evaluation Profile
+                  </label>
+                  <select
+                    id="profile-select"
+                    value={selectedProfileId}
+                    onChange={(e) => handleProfileChange(e.target.value)}
+                    className="mt-1.5 w-full rounded-md border border-stone-300 bg-white px-3 py-2 text-sm font-medium text-stone-900 focus:border-stone-700 focus:outline-none"
+                  >
+                    {(state?.topicProfiles ?? []).map((profile) => (
+                      <option key={profile.id} value={profile.id}>
+                        {profile.displayName}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-3 gap-4 sm:grid-cols-6">
@@ -340,7 +410,7 @@ export default function App() {
           <PipelineCard
             step="1"
             title="Collect Research"
-            description="Queries OpenAlex & Crossref for procrastination literature and screens titles/abstracts."
+            description={`Queries OpenAlex & Crossref for ${activeProfile?.displayName ?? 'Procrastination'} literature and screens titles/abstracts.`}
             icon={<BookOpen className="h-4 w-4" />}
             running={runningStage === 'collect'}
             disabled={runningStage !== null || loadingState}
@@ -396,7 +466,7 @@ export default function App() {
           <PipelineCard
             step="4"
             title="Evaluate Papers"
-            description="Rule-based scoring (0–100) across procrastination signals and 10 psychological concepts."
+            description={`Rule-based scoring (0–100) for ${activeProfile?.displayName ?? 'Procrastination'} signals and related concepts.`}
             icon={<ClipboardCheck className="h-4 w-4" />}
             running={runningStage === 'evaluate'}
             disabled={runningStage !== null || loadingState}
@@ -479,6 +549,11 @@ export default function App() {
                           {evalInfo.relevance_score !== null && (
                             <span className="text-xs font-semibold text-stone-700">
                               Score: {evalInfo.relevance_score}/100
+                            </span>
+                          )}
+                          {evalInfo.evaluator_version && (
+                            <span className="rounded bg-stone-100 px-1.5 py-0.5 font-mono text-[10px] text-stone-600">
+                              {evalInfo.evaluator_version}
                             </span>
                           )}
                           {paper.publication_year && (

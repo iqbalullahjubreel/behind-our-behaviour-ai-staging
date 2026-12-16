@@ -147,6 +147,71 @@ describe('research pipeline (offline mocked OpenAlex & Crossref)', () => {
     expect(res).toBeNull();
   });
 
+  it('collects research using alternative topic profiles and filters excluded terms', async () => {
+    const topic = await store.createQueueTopic('Habit Loops & Daily Cues', 'habit-formation');
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('https://api.openalex.org/works?')) {
+        return jsonResponse({
+          results: [
+            {
+              id: 'https://openalex.org/W-habit-1',
+              doi: 'https://doi.org/10.1000/habit-psych',
+              title: 'Habit Formation and Behavioral Automaticity in Daily Routines',
+              publication_year: 2023,
+              abstract_inverted_index: {
+                Habit: [0],
+                formation: [1],
+                depends: [2],
+                on: [3],
+                context: [4],
+                cue: [5],
+                repetition: [6],
+              },
+            },
+            {
+              id: 'https://openalex.org/W-habit-excluded',
+              doi: 'https://doi.org/10.1000/habit-crystal',
+              title: 'Crystal Habit Growth in Quartz',
+              publication_year: 2023,
+              abstract_inverted_index: {
+                Crystal: [0],
+                habit: [1],
+                mineral: [2],
+              },
+            },
+          ],
+        });
+      }
+      if (url.startsWith('https://api.crossref.org/works?')) {
+        return jsonResponse({ message: { items: [] } });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await runCollectResearch({
+      contentId: topic.id,
+      profileId: 'habit-formation',
+      searchPhrases: ['habit formation and automaticity'],
+      resultsPerSearch: 5,
+    });
+
+    expect(res).not.toBeNull();
+    expect(res!.profileId).toBe('habit-formation');
+    expect(res!.openalexChecked).toBe(2);
+    expect(res!.openalexSaved).toBe(1);
+    expect(res!.notes).toContain('Habit Formation (habit-formation)');
+
+    const sources = await store.listSources(topic.id);
+    expect(sources).toHaveLength(1);
+    expect(sources[0].source_metadata.topic_profile_id).toBe('habit-formation');
+
+    await expect(
+      runCollectResearch({ contentId: topic.id, profileId: 'invalid-profile-id' }),
+    ).rejects.toThrow('Unknown topic profile');
+  });
+
   it('enriches missing abstracts from Crossref with OpenAlex fallback and tracks missing DOIs', async () => {
     const topic = await store.createQueueTopic('Enrichment Test Topic');
     const crPaperId = 'enrich-cr-1';

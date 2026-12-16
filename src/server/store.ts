@@ -5,6 +5,7 @@ import { normalizeDoi } from './textUtils.js';
 export interface ContentQueueItem {
   id: string;
   topic: string;
+  topic_profile_id?: string;
   status: 'queued' | 'researching' | 'completed' | 'failed';
   research_notes: string | null;
   error_message: string | null;
@@ -96,6 +97,7 @@ function createInitialMockQueue(): ContentQueueItem[] {
     {
       id: DEFAULT_CONTENT_ID,
       topic: 'Procrastination, Emotion Regulation & Temporal Motivation',
+      topic_profile_id: 'procrastination',
       status: 'queued',
       research_notes: null,
       error_message: null,
@@ -202,7 +204,7 @@ export const store = {
     return [...mockQueue];
   },
 
-  async createQueueTopic(topic: string): Promise<ContentQueueItem> {
+  async createQueueTopic(topic: string, topicProfileId?: string): Promise<ContentQueueItem> {
     const clean = topic.trim();
     if (isSupabaseConfigured()) {
       const created = await supabaseRequest<ContentQueueItem[]>(
@@ -217,6 +219,7 @@ export const store = {
     const item: ContentQueueItem = {
       id: randomUUID(),
       topic: clean,
+      topic_profile_id: topicProfileId || 'procrastination',
       status: 'queued',
       research_notes: null,
       error_message: null,

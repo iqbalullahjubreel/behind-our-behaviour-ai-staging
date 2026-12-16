@@ -143,4 +143,101 @@ describe('Express API integration tests', () => {
     expect(res.status).toBe(404);
     expect(res.body).toEqual({ error: 'API route not found.' });
   });
+
+  it('exposes topic profiles in /api/state and validates profileId across queue, collect, and evaluate', async () => {
+    const stateRes = await request(app).get('/api/state');
+    expect(stateRes.status).toBe(200);
+    expect(stateRes.body.defaultTopicProfileId).toBe('procrastination');
+    expect(stateRes.body.topicProfiles.map((p: { id: string }) => p.id)).toEqual([
+      'procrastination',
+      'social-anxiety',
+      'habit-formation',
+      'self-sabotage',
+      'decision-making',
+    ]);
+
+    const invalidQueue = await request(app)
+      .post('/api/queue')
+      .send({ topic: 'Bad Profile Topic', profileId: 'not-a-topic' });
+    expect(invalidQueue.status).toBe(400);
+
+    const invalidCollect = await request(app)
+      .post('/api/pipeline/collect')
+      .send({ contentId: DEFAULT_CONTENT_ID, profileId: 'does-not-exist' });
+    expect(invalidCollect.status).toBe(400);
+
+    const invalidEval = await request(app)
+      .post('/api/pipeline/evaluate')
+      .send({
+        contentId: DEFAULT_CONTENT_ID,
+        customProfile: { id: '', displayName: '' },
+      });
+    expect(invalidEval.status).toBe(400);
+
+    const queueRes = await request(app)
+      .post('/api/queue')
+      .send({ topic: 'Social Anxiety Mechanisms', profileId: 'social-anxiety' });
+    expect(queueRes.status).toBe(201);
+    expect(queueRes.body.topic_profile_id).toBe('social-anxiety');
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('https://api.openalex.org/works?')) {
+        return jsonResponse({
+          results: [
+            {
+              id: 'https://openalex.org/W-sa-api',
+              doi: 'https://doi.org/10.1000/sa-api-1',
+              title: 'Social Anxiety and Fear of Negative Evaluation in Adolescents',
+              publication_year: 2024,
+              abstract_inverted_index: {
+                Social: [0],
+                anxiety: [1],
+                involves: [2],
+                fear: [3],
+                of: [4],
+                negative: [5],
+                evaluation: [6],
+                safety: [7],
+                behavior: [8],
+                attentional: [9],
+                bias: [10],
+                and: [11],
+                emotion: [12],
+                regulation: [13],
+                difficulties: [14],
+                across: [15],
+                daily: [16],
+                interactions: [17],
+              },
+            },
+          ],
+        });
+      }
+      if (url.startsWith('https://api.crossref.org/works?')) {
+        return jsonResponse({ message: { items: [] } });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const collectRes = await request(app).post('/api/pipeline/collect').send({
+      contentId: queueRes.body.id,
+      profileId: 'social-anxiety',
+      searchPhrases: ['social anxiety and fear of negative evaluation'],
+      resultsPerSearch: 2,
+    });
+    expect(collectRes.status).toBe(200);
+    expect(collectRes.body.profileId).toBe('social-anxiety');
+    expect(collectRes.body.totalSaved).toBe(1);
+
+    const evalRes = await request(app).post('/api/pipeline/evaluate').send({
+      contentId: queueRes.body.id,
+      profileId: 'social-anxiety',
+    });
+    expect(evalRes.status).toBe(200);
+    expect(evalRes.body.evaluatorVersion).toBe('topic-configurable-v2');
+    expect(evalRes.body.profileId).toBe('social-anxiety');
+    expect(evalRes.body.relevant).toBe(1);
+  });
 });
