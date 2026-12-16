@@ -92,6 +92,12 @@ interface BackgroundJob {
   evaluatorVersion: string | null;
   status: JobStatus;
   progress: JobProgress;
+  retryCount: number;
+  maxRetries: number;
+  nextRetryAt: string | null;
+  lastError: string | null;
+  lockStatus: 'held' | 'released';
+  recoveredAt: string | null;
   resultSummary: Record<string, unknown> | null;
   error: string | null;
   createdAt: string;
@@ -399,6 +405,12 @@ export default function App() {
       });
       const data = await response.json();
       if (!response.ok) {
+        if (response.status === 409 && data.conflictingJobId) {
+          void loadJobs(true);
+          throw new Error(
+            `${data.error} (Conflicting job: #${String(data.conflictingJobId).slice(0, 8)})`,
+          );
+        }
         throw new Error(data.error || 'Failed to queue background job.');
       }
 
@@ -680,10 +692,34 @@ export default function App() {
                         </span>
                       )}
                       <JobStatusBadge status={job.status} />
+                      <span
+                        className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                          job.lockStatus === 'held'
+                            ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                            : 'bg-stone-50 text-stone-500 border border-stone-200'
+                        }`}
+                      >
+                        lock: {job.lockStatus}
+                      </span>
+                      {(job.retryCount > 0 || job.nextRetryAt) && (
+                        <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-medium text-amber-900">
+                          Retries: {job.retryCount}/{job.maxRetries}
+                        </span>
+                      )}
+                      {job.recoveredAt && (
+                        <span className="rounded bg-red-100 px-1.5 py-0.5 text-[11px] font-medium text-red-800">
+                          Recovered (stale)
+                        </span>
+                      )}
                     </div>
 
                     <div className="flex items-center gap-3 text-[11px] text-stone-500">
                       <span>{job.progress.percent}%</span>
+                      {job.nextRetryAt && (
+                        <span className="text-amber-700">
+                          Next retry {new Date(job.nextRetryAt).toLocaleTimeString()}
+                        </span>
+                      )}
                       <span>Created {new Date(job.createdAt).toLocaleTimeString()}</span>
                     </div>
                   </div>
@@ -713,9 +749,17 @@ export default function App() {
                     )}
                   </div>
 
-                  {job.error && (
-                    <p className="mt-1.5 rounded border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs text-red-700">
-                      {job.error}
+                  {(job.error || job.lastError) && (
+                    <p
+                      className={`mt-1.5 rounded border px-2.5 py-1.5 text-xs ${
+                        job.status === 'failed'
+                          ? 'border-red-200 bg-red-50 text-red-700'
+                          : 'border-amber-200 bg-amber-50 text-amber-800'
+                      }`}
+                    >
+                      {job.error
+                        ? job.error
+                        : `Last transient error (retrying): ${job.lastError}`}
                     </p>
                   )}
                 </li>

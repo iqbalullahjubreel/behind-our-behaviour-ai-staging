@@ -14,6 +14,7 @@ import { TopicEvaluationProfile, TopicProfileError, resolveTopicProfile } from '
 
 export type JobOperation = 'collect' | 'enrich' | 'recover' | 'evaluate';
 export type JobStatus = 'queued' | 'running' | 'completed' | 'failed';
+export type LockStatus = 'held' | 'released';
 
 export interface JobProgress {
   stage: string;
@@ -24,12 +25,21 @@ export interface JobProgress {
 
 export interface BackgroundJob {
   id: string;
+  jobKey: string;
   contentId: string;
   operation: JobOperation;
   profileId: string;
   evaluatorVersion: EvaluatorVersion | null;
   status: JobStatus;
   progress: JobProgress;
+  retryCount: number;
+  maxRetries: number;
+  nextRetryAt: string | null;
+  lastError: string | null;
+  lockStatus: LockStatus;
+  lockKeys: string[];
+  leaseExpiresAt: string | null;
+  recoveredAt: string | null;
   resultSummary: Record<string, unknown> | null;
   error: string | null;
   createdAt: string;
@@ -47,6 +57,7 @@ export interface CreateJobInput {
   searchPhrases?: unknown;
   resultsPerSearch?: unknown;
   reevaluateAll?: unknown;
+  maxRetries?: unknown;
 }
 
 export interface ListJobsOptions {
@@ -64,6 +75,14 @@ export interface ListJobsResult {
   persistence: 'in-memory';
 }
 
+export interface JobPolicyConfig {
+  defaultMaxRetries: number;
+  maxAllowedRetries: number;
+  baseRetryDelayMs: number;
+  maxRetryDelayMs: number;
+  leaseTimeoutMs: number;
+}
+
 export class JobValidationError extends Error {
   statusCode: number;
 
@@ -71,6 +90,35 @@ export class JobValidationError extends Error {
     super(message);
     this.name = 'JobValidationError';
     this.statusCode = statusCode;
+  }
+}
+
+export class JobConflictError extends Error {
+  statusCode = 409;
+  conflictingJobId: string;
+  conflictType: 'duplicate_job' | 'stage_lock_conflict';
+  lockKey: string;
+
+  constructor(
+    message: string,
+    conflictingJobId: string,
+    conflictType: 'duplicate_job' | 'stage_lock_conflict',
+    lockKey: string,
+  ) {
+    super(message);
+    this.name = 'JobConflictError';
+    this.conflictingJobId = conflictingJobId;
+    this.conflictType = conflictType;
+    this.lockKey = lockKey;
+  }
+}
+
+export class NonRetryableJobError extends Error {
+  readonly retryable = false;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'NonRetryableJobError';
   }
 }
 
@@ -90,12 +138,188 @@ const VALID_STATUSES: ReadonlySet<string> = new Set([
 
 const MAX_JOBS_RETAINED = 200;
 
+export const DEFAULT_JOB_POLICY: JobPolicyConfig = {
+  defaultMaxRetries: 2,
+  maxAllowedRetries: 5,
+  baseRetryDelayMs: 500,
+  maxRetryDelayMs: 10_000,
+  leaseTimeoutMs: 5 * 60 * 1000,
+};
+
+let activePolicy: JobPolicyConfig = { ...DEFAULT_JOB_POLICY };
+
+interface LockEntry {
+  key: string;
+  ownerJobId: string;
+  acquiredAt: string;
+}
+
 /**
- * In-memory job store (Stage 1D Part 1).
- * Jobs live in process memory only and disappear when the server restarts.
+ * In-memory job store, active-key index, and concurrency locks (Stage 1D Parts 1 & 2).
+ * Process restarts erase all in-memory jobs and locks; this does NOT provide crash durability.
  */
 const jobsById = new Map<string, BackgroundJob>();
 const jobOrder: string[] = [];
+const activeJobByKey = new Map<string, string>();
+const activeLocks = new Map<string, LockEntry>();
+const retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const executionTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const recoveringJobIds = new Set<string>();
+
+export function configureJobSystem(overrides: Partial<JobPolicyConfig>): JobPolicyConfig {
+  activePolicy = {
+    ...activePolicy,
+    ...overrides,
+  };
+  return { ...activePolicy };
+}
+
+export function getJobPolicyConfig(): JobPolicyConfig {
+  return { ...activePolicy };
+}
+
+function buildJobKey(
+  contentId: string,
+  operation: JobOperation,
+  profileId: string,
+  evaluatorVersion: EvaluatorVersion | null,
+): string {
+  if (operation === 'collect') {
+    return `${contentId}:collect:${profileId}`;
+  }
+  if (operation === 'evaluate') {
+    return `${contentId}:evaluate:${profileId}:${evaluatorVersion ?? EVALUATOR_VERSION}`;
+  }
+  return `${contentId}:${operation}`;
+}
+
+function buildLockKeys(contentId: string, operation: JobOperation): string[] {
+  // Per-content lock prevents conflicting pipeline stages (e.g. collect/enrich/recover/evaluate)
+  // on the same contentId; per-stage lock prevents concurrent runs of the same stage.
+  return [`content:${contentId}`, `stage:${contentId}:${operation}`];
+}
+
+export function acquireJobLocks(
+  jobId: string,
+  lockKeys: string[],
+): { ok: true } | { ok: false; lockKey: string; ownerJobId: string } {
+  for (const key of lockKeys) {
+    const existing = activeLocks.get(key);
+    if (existing && existing.ownerJobId !== jobId) {
+      return { ok: false, lockKey: key, ownerJobId: existing.ownerJobId };
+    }
+  }
+
+  const now = new Date().toISOString();
+  for (const key of lockKeys) {
+    if (!activeLocks.has(key)) {
+      activeLocks.set(key, {
+        key,
+        ownerJobId: jobId,
+        acquiredAt: now,
+      });
+    }
+  }
+  return { ok: true };
+}
+
+export function releaseJobLock(key: string, ownerJobId: string): boolean {
+  const existing = activeLocks.get(key);
+  if (!existing || existing.ownerJobId !== ownerJobId) {
+    return false;
+  }
+  activeLocks.delete(key);
+  return true;
+}
+
+export function releaseLocksForJob(job: BackgroundJob): number {
+  let released = 0;
+  for (const key of job.lockKeys) {
+    if (releaseJobLock(key, job.id)) {
+      released += 1;
+    }
+  }
+  if (activeJobByKey.get(job.jobKey) === job.id) {
+    activeJobByKey.delete(job.jobKey);
+  }
+  job.lockStatus = 'released';
+  return released;
+}
+
+export function getActiveLockSnapshot(): Array<{ key: string; ownerJobId: string; acquiredAt: string }> {
+  return Array.from(activeLocks.values()).map((entry) => ({ ...entry }));
+}
+
+export function isRetryableJobError(error: unknown): boolean {
+  if (!error) return false;
+  if (
+    error instanceof JobValidationError ||
+    error instanceof TopicProfileError ||
+    error instanceof JobConflictError ||
+    error instanceof NonRetryableJobError
+  ) {
+    return false;
+  }
+
+  if (typeof error === 'object' && error !== null && 'retryable' in error) {
+    if ((error as { retryable?: unknown }).retryable === false) {
+      return false;
+    }
+  }
+
+  const message = error instanceof Error ? error.message : String(error);
+  const lower = message.toLowerCase();
+
+  // Permanent/domain errors that should never be retried
+  if (
+    lower.includes('no matching queued topic found') ||
+    lower.includes('invalid topic profile') ||
+    lower.includes('unknown topic profile') ||
+    lower.includes('invalid evaluatorversion') ||
+    /\bhttp (400|401|403|404|422)\b/.test(lower)
+  ) {
+    // Unless a multi-provider error also includes a transient 5xx/429/timeout
+    const hasTransientSignal =
+      /\bhttp (429|500|502|503|504)\b/.test(lower) ||
+      lower.includes('timeout') ||
+      lower.includes('aborted') ||
+      lower.includes('econnreset') ||
+      lower.includes('etimedout') ||
+      lower.includes('fetch failed');
+    if (!hasTransientSignal) {
+      return false;
+    }
+  }
+
+  if (error instanceof TypeError && !lower.includes('fetch')) {
+    return false;
+  }
+
+  // Known transient signals
+  if (
+    /\bhttp (429|500|502|503|504)\b/.test(lower) ||
+    lower.includes('both research providers failed') ||
+    lower.includes('timeout') ||
+    lower.includes('aborted') ||
+    lower.includes('network') ||
+    lower.includes('fetch failed') ||
+    lower.includes('econnreset') ||
+    lower.includes('etimedout') ||
+    lower.includes('eai_again') ||
+    lower.includes('temporarily unavailable') ||
+    lower.includes('transient')
+  ) {
+    return true;
+  }
+
+  return true;
+}
+
+export function computeExponentialBackoffMs(retryAttempt: number): number {
+  const exponent = Math.max(0, retryAttempt - 1);
+  const raw = activePolicy.baseRetryDelayMs * 2 ** exponent;
+  return Math.min(raw, activePolicy.maxRetryDelayMs);
+}
 
 interface NormalizedJobParams {
   operation: JobOperation;
@@ -108,6 +332,7 @@ interface NormalizedJobParams {
   searchPhrases?: string[];
   resultsPerSearch?: number;
   reevaluateAll: boolean;
+  maxRetries: number;
 }
 
 function validateAndNormalizeJobInput(input: CreateJobInput): NormalizedJobParams {
@@ -208,6 +433,22 @@ function validateAndNormalizeJobInput(input: CreateJobInput): NormalizedJobParam
     reevaluateAll = input.reevaluateAll;
   }
 
+  let maxRetries = activePolicy.defaultMaxRetries;
+  if (input.maxRetries !== undefined && input.maxRetries !== null) {
+    if (
+      typeof input.maxRetries !== 'number' ||
+      !Number.isFinite(input.maxRetries) ||
+      !Number.isInteger(input.maxRetries) ||
+      input.maxRetries < 0 ||
+      input.maxRetries > activePolicy.maxAllowedRetries
+    ) {
+      throw new JobValidationError(
+        `Invalid maxRetries: expected an integer between 0 and ${activePolicy.maxAllowedRetries}.`,
+      );
+    }
+    maxRetries = input.maxRetries;
+  }
+
   return {
     operation,
     contentId,
@@ -219,6 +460,7 @@ function validateAndNormalizeJobInput(input: CreateJobInput): NormalizedJobParam
     searchPhrases,
     resultsPerSearch,
     reevaluateAll,
+    maxRetries,
   };
 }
 
@@ -282,6 +524,7 @@ function summarizeResult(
 function cloneJob(job: BackgroundJob): BackgroundJob {
   return {
     ...job,
+    lockKeys: [...job.lockKeys],
     progress: { ...job.progress },
     resultSummary: job.resultSummary ? { ...job.resultSummary } : null,
   };
@@ -294,14 +537,109 @@ function updateProgress(job: BackgroundJob, stage: string, percent: number, mess
     message,
     updatedAt: new Date().toISOString(),
   };
+  if (job.status === 'running' && !job.recoveredAt) {
+    job.leaseExpiresAt = new Date(Date.now() + activePolicy.leaseTimeoutMs).toISOString();
+  }
+}
+
+export function recoverStaleJobs(nowMs = Date.now()): BackgroundJob[] {
+  const recovered: BackgroundJob[] = [];
+
+  for (const id of jobOrder) {
+    const job = jobsById.get(id);
+    if (!job) continue;
+    if (job.status !== 'running' || job.recoveredAt !== null) continue;
+    if (!job.leaseExpiresAt) continue;
+
+    const leaseMs = Date.parse(job.leaseExpiresAt);
+    if (!Number.isFinite(leaseMs) || leaseMs > nowMs) continue;
+
+    // Prevent two recovery attempts from processing the same job
+    if (recoveringJobIds.has(job.id)) continue;
+    recoveringJobIds.add(job.id);
+
+    try {
+      // Re-check status inside guard
+      if (job.status !== 'running' || job.recoveredAt !== null) continue;
+
+      const execTimer = executionTimers.get(job.id);
+      if (execTimer) {
+        clearTimeout(execTimer);
+        executionTimers.delete(job.id);
+      }
+      const retryTimer = retryTimers.get(job.id);
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimers.delete(job.id);
+      }
+
+      const nowIso = new Date(nowMs).toISOString();
+      const staleMsg = `Job abandoned after exceeding ${activePolicy.leaseTimeoutMs}ms lease timeout; recovered as failed.`;
+      job.status = 'failed';
+      job.completedAt = nowIso;
+      job.recoveredAt = nowIso;
+      job.nextRetryAt = null;
+      job.leaseExpiresAt = null;
+      job.error = staleMsg;
+      job.lastError = staleMsg;
+      job.progress = {
+        stage: 'recovered_stale',
+        percent: job.progress.percent,
+        message: staleMsg,
+        updatedAt: nowIso,
+      };
+
+      // Release only locks owned by this abandoned job
+      releaseLocksForJob(job);
+      recovered.push(cloneJob(job));
+    } finally {
+      recoveringJobIds.delete(job.id);
+    }
+  }
+
+  return recovered;
 }
 
 async function executeJob(job: BackgroundJob, params: NormalizedJobParams): Promise<void> {
+  if (job.recoveredAt || job.status === 'failed' || job.status === 'completed') {
+    return;
+  }
+
+  // Ensure lock ownership still belongs to this job before starting attempt
+  const lockCheck = acquireJobLocks(job.id, job.lockKeys);
+  if (!lockCheck.ok) {
+    const msg = `Cannot start job ${job.id}: lock "${lockCheck.lockKey}" held by ${lockCheck.ownerJobId}.`;
+    job.status = 'failed';
+    job.completedAt = new Date().toISOString();
+    job.nextRetryAt = null;
+    job.leaseExpiresAt = null;
+    job.error = msg;
+    job.lastError = msg;
+    updateProgress(job, 'failed', job.progress.percent, msg);
+    if (activeJobByKey.get(job.jobKey) === job.id) {
+      activeJobByKey.delete(job.jobKey);
+    }
+    return;
+  }
+
+  const nowMs = Date.now();
   job.status = 'running';
-  job.startedAt = new Date().toISOString();
-  updateProgress(job, params.operation, 5, `Starting ${params.operation} pipeline stage...`);
+  if (!job.startedAt) {
+    job.startedAt = new Date(nowMs).toISOString();
+  }
+  job.nextRetryAt = null;
+  job.leaseExpiresAt = new Date(nowMs + activePolicy.leaseTimeoutMs).toISOString();
+  updateProgress(
+    job,
+    params.operation,
+    5,
+    job.retryCount > 0
+      ? `Retrying ${params.operation} pipeline stage (attempt ${job.retryCount + 1}/${job.maxRetries + 1})...`
+      : `Starting ${params.operation} pipeline stage...`,
+  );
 
   const onProgress = (update: { stage: string; percent: number; message: string }) => {
+    if (job.recoveredAt || job.status !== 'running') return;
     updateProgress(job, update.stage, update.percent, update.message);
   };
 
@@ -329,7 +667,7 @@ async function executeJob(job: BackgroundJob, params: NormalizedJobParams): Prom
         onProgress,
       });
       if (!collected) {
-        throw new Error('No matching queued topic found.');
+        throw new NonRetryableJobError('No matching queued topic found.');
       }
       job.profileId = collected.profileId;
       rawResult = collected;
@@ -347,25 +685,102 @@ async function executeJob(job: BackgroundJob, params: NormalizedJobParams): Prom
       });
     }
 
+    // If stale-job recovery already terminated this job while async work was in flight, do not overwrite
+    if (job.recoveredAt || job.status !== 'running') {
+      return;
+    }
+
     job.status = 'completed';
     job.completedAt = new Date().toISOString();
+    job.nextRetryAt = null;
+    job.leaseExpiresAt = null;
     job.resultSummary = summarizeResult(params.operation, rawResult);
     updateProgress(job, 'completed', 100, `Completed ${params.operation} pipeline stage.`);
+    releaseLocksForJob(job);
   } catch (err) {
+    if (job.recoveredAt || job.status !== 'running') {
+      return;
+    }
+
     const message = err instanceof Error ? err.message : String(err);
+    job.lastError = message;
+    job.leaseExpiresAt = null;
+
+    const retryable = isRetryableJobError(err);
+    if (retryable && job.retryCount < job.maxRetries) {
+      job.retryCount += 1;
+      const delayMs = computeExponentialBackoffMs(job.retryCount);
+      const nextRetryIso = new Date(Date.now() + delayMs).toISOString();
+      job.status = 'queued';
+      job.nextRetryAt = nextRetryIso;
+      updateProgress(
+        job,
+        'retry_scheduled',
+        job.progress.percent,
+        `Transient error: ${message}. Retry ${job.retryCount}/${job.maxRetries} scheduled in ${delayMs}ms.`,
+      );
+
+      const timer = setTimeout(() => {
+        retryTimers.delete(job.id);
+        void executeJob(job, params);
+      }, delayMs);
+      retryTimers.set(job.id, timer);
+      return;
+    }
+
     job.status = 'failed';
     job.completedAt = new Date().toISOString();
+    job.nextRetryAt = null;
     job.error = message;
     updateProgress(job, 'failed', job.progress.percent, `Failed: ${message}`);
+    releaseLocksForJob(job);
   }
 }
 
 export function enqueueBackgroundJob(input: CreateJobInput): BackgroundJob {
-  const params = validateAndNormalizeJobInput(input);
-  const now = new Date().toISOString();
+  // Recover any expired running jobs before evaluating conflicts and locks
+  recoverStaleJobs();
 
+  const params = validateAndNormalizeJobInput(input);
+  const jobKey = buildJobKey(
+    params.contentId,
+    params.operation,
+    params.profile.id,
+    params.evaluatorVersion,
+  );
+
+  // 1. Duplicate active job identity check
+  const existingDuplicateId = activeJobByKey.get(jobKey);
+  if (existingDuplicateId) {
+    const existing = jobsById.get(existingDuplicateId);
+    if (existing && (existing.status === 'queued' || existing.status === 'running')) {
+      throw new JobConflictError(
+        `A ${existing.operation} job is already ${existing.status} for content "${params.contentId}" (profile: ${params.profile.id}).`,
+        existing.id,
+        'duplicate_job',
+        jobKey,
+      );
+    }
+    activeJobByKey.delete(jobKey);
+  }
+
+  // 2. Atomic per-content and per-stage lock acquisition
+  const jobId = randomUUID();
+  const lockKeys = buildLockKeys(params.contentId, params.operation);
+  const lockResult = acquireJobLocks(jobId, lockKeys);
+  if (!lockResult.ok) {
+    throw new JobConflictError(
+      `Conflicting active job holds lock "${lockResult.lockKey}" for content "${params.contentId}".`,
+      lockResult.ownerJobId,
+      'stage_lock_conflict',
+      lockResult.lockKey,
+    );
+  }
+
+  const now = new Date().toISOString();
   const job: BackgroundJob = {
-    id: randomUUID(),
+    id: jobId,
+    jobKey,
     contentId: params.contentId,
     operation: params.operation,
     profileId: params.profile.id,
@@ -377,6 +792,14 @@ export function enqueueBackgroundJob(input: CreateJobInput): BackgroundJob {
       message: `Queued ${params.operation} job.`,
       updatedAt: now,
     },
+    retryCount: 0,
+    maxRetries: params.maxRetries,
+    nextRetryAt: null,
+    lastError: null,
+    lockStatus: 'held',
+    lockKeys,
+    leaseExpiresAt: null,
+    recoveredAt: null,
     resultSummary: null,
     error: null,
     createdAt: now,
@@ -385,24 +808,31 @@ export function enqueueBackgroundJob(input: CreateJobInput): BackgroundJob {
   };
 
   jobsById.set(job.id, job);
+  activeJobByKey.set(jobKey, job.id);
   jobOrder.unshift(job.id);
 
   if (jobOrder.length > MAX_JOBS_RETAINED) {
     const removedId = jobOrder.pop();
     if (removedId) {
-      jobsById.delete(removedId);
+      const removed = jobsById.get(removedId);
+      if (removed && removed.status !== 'queued' && removed.status !== 'running') {
+        jobsById.delete(removedId);
+      }
     }
   }
 
   // Schedule execution asynchronously on the next event-loop tick so POST /api/jobs returns HTTP 202 immediately
-  setTimeout(() => {
+  const timer = setTimeout(() => {
+    executionTimers.delete(job.id);
     void executeJob(job, params);
   }, 0);
+  executionTimers.set(job.id, timer);
 
   return cloneJob(job);
 }
 
 export function getBackgroundJob(jobId: string): BackgroundJob | null {
+  recoverStaleJobs();
   const cleanId = typeof jobId === 'string' ? jobId.trim() : '';
   if (!cleanId) return null;
   const found = jobsById.get(cleanId);
@@ -410,6 +840,7 @@ export function getBackgroundJob(jobId: string): BackgroundJob | null {
 }
 
 export function listBackgroundJobs(options?: ListJobsOptions): ListJobsResult {
+  recoverStaleJobs();
   const limit = options?.limit ?? 20;
   const offset = options?.offset ?? 0;
 
@@ -449,7 +880,85 @@ export function parseJobStatusFilter(value: unknown): JobStatus | undefined {
   return value.trim() as JobStatus;
 }
 
+/**
+ * Test helper: creates a synthetic running job with an expired/custom lease so stale-job
+ * recovery and lock-ownership rules can be verified deterministically offline.
+ */
+export function createStaleJobForTests(overrides?: {
+  contentId?: string;
+  operation?: JobOperation;
+  leaseExpiresAt?: string;
+}): BackgroundJob {
+  const contentId = overrides?.contentId ?? DEFAULT_CONTENT_ID;
+  const operation = overrides?.operation ?? 'enrich';
+  const jobId = randomUUID();
+  const lockKeys = buildLockKeys(contentId, operation);
+  const lockResult = acquireJobLocks(jobId, lockKeys);
+  if (!lockResult.ok) {
+    throw new JobConflictError(
+      `Lock already held by ${lockResult.ownerJobId}`,
+      lockResult.ownerJobId,
+      'stage_lock_conflict',
+      lockResult.lockKey,
+    );
+  }
+
+  const now = new Date().toISOString();
+  const jobKey = buildJobKey(contentId, operation, 'procrastination', null);
+  const job: BackgroundJob = {
+    id: jobId,
+    jobKey,
+    contentId,
+    operation,
+    profileId: 'procrastination',
+    evaluatorVersion: null,
+    status: 'running',
+    progress: {
+      stage: operation,
+      percent: 30,
+      message: 'In-flight synthetic job',
+      updatedAt: now,
+    },
+    retryCount: 0,
+    maxRetries: activePolicy.defaultMaxRetries,
+    nextRetryAt: null,
+    lastError: null,
+    lockStatus: 'held',
+    lockKeys,
+    leaseExpiresAt: overrides?.leaseExpiresAt ?? new Date(Date.now() - 10_000).toISOString(),
+    recoveredAt: null,
+    resultSummary: null,
+    error: null,
+    createdAt: now,
+    startedAt: now,
+    completedAt: null,
+  };
+
+  jobsById.set(job.id, job);
+  activeJobByKey.set(jobKey, job.id);
+  jobOrder.unshift(job.id);
+  return cloneJob(job);
+}
+
+// Background stale-job sweep every 30s; .unref() ensures it never blocks process shutdown
+const staleSweepTimer = setInterval(() => {
+  recoverStaleJobs();
+}, 30_000);
+staleSweepTimer.unref();
+
 export function resetJobsForTests(): void {
+  for (const timer of retryTimers.values()) {
+    clearTimeout(timer);
+  }
+  for (const timer of executionTimers.values()) {
+    clearTimeout(timer);
+  }
+  retryTimers.clear();
+  executionTimers.clear();
+  recoveringJobIds.clear();
+  activeLocks.clear();
+  activeJobByKey.clear();
   jobsById.clear();
   jobOrder.splice(0, jobOrder.length);
+  activePolicy = { ...DEFAULT_JOB_POLICY };
 }

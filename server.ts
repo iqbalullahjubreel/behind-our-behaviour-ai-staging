@@ -26,6 +26,7 @@ import {
   resolveTopicProfile,
 } from './src/server/topicProfiles.js';
 import {
+  JobConflictError,
   JobValidationError,
   enqueueBackgroundJob,
   getBackgroundJob,
@@ -227,6 +228,14 @@ export function createApp(options?: { config?: ServerConfig; registerFallbacks?:
       const job = enqueueBackgroundJob(req.body);
       return res.status(202).json(job);
     } catch (error) {
+      if (error instanceof JobConflictError) {
+        return res.status(error.statusCode).json({
+          error: error.message,
+          conflictingJobId: error.conflictingJobId,
+          conflictType: error.conflictType,
+          lockKey: error.lockKey,
+        });
+      }
       if (error instanceof JobValidationError || error instanceof TopicProfileError) {
         return res.status(error.statusCode).json({ error: error.message });
       }
