@@ -25,6 +25,13 @@ import {
   listTopicProfiles,
   resolveTopicProfile,
 } from './src/server/topicProfiles.js';
+import {
+  JobValidationError,
+  enqueueBackgroundJob,
+  getBackgroundJob,
+  listBackgroundJobs,
+  parseJobStatusFilter,
+} from './src/server/jobs.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -213,6 +220,67 @@ export function createApp(options?: { config?: ServerConfig; registerFallbacks?:
       const msg = error instanceof Error ? error.message : 'Research evaluation failed';
       return res.status(500).json({ error: msg });
     }
+  });
+
+  app.post('/api/jobs', (req, res) => {
+    try {
+      const job = enqueueBackgroundJob(req.body);
+      return res.status(202).json(job);
+    } catch (error) {
+      if (error instanceof JobValidationError || error instanceof TopicProfileError) {
+        return res.status(error.statusCode).json({ error: error.message });
+      }
+      const msg = error instanceof Error ? error.message : 'Failed to enqueue job';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get('/api/jobs', (req, res) => {
+    try {
+      let limit = 20;
+      if (req.query.limit !== undefined) {
+        const parsed = Number(req.query.limit);
+        if (!Number.isInteger(parsed) || parsed < 1 || parsed > 100) {
+          return res
+            .status(400)
+            .json({ error: 'Invalid limit parameter: expected an integer between 1 and 100.' });
+        }
+        limit = parsed;
+      }
+
+      let offset = 0;
+      if (req.query.offset !== undefined) {
+        const parsed = Number(req.query.offset);
+        if (!Number.isInteger(parsed) || parsed < 0) {
+          return res
+            .status(400)
+            .json({ error: 'Invalid offset parameter: expected a non-negative integer.' });
+        }
+        offset = parsed;
+      }
+
+      const status = parseJobStatusFilter(req.query.status);
+      const contentId =
+        typeof req.query.contentId === 'string' && req.query.contentId.trim()
+          ? req.query.contentId.trim()
+          : undefined;
+
+      return res.json(listBackgroundJobs({ limit, offset, status, contentId }));
+    } catch (error) {
+      if (error instanceof JobValidationError) {
+        return res.status(error.statusCode).json({ error: error.message });
+      }
+      const msg = error instanceof Error ? error.message : 'Failed to list jobs';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get('/api/jobs/:jobId', (req, res) => {
+    const job = getBackgroundJob(req.params.jobId);
+    if (!job) {
+      return res.status(404).json({ error: 'Job not found.' });
+    }
+    return res.json(job);
   });
 
   if (options?.registerFallbacks !== false) {

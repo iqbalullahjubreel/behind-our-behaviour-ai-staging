@@ -127,8 +127,14 @@ async function getOpenAlexData(doi: string, logs: string[]): Promise<EnrichmentD
 
 export async function runEnrichResearch(
   contentId = DEFAULT_CONTENT_ID,
+  onProgress?: (update: { stage: string; percent: number; message: string }) => void,
 ): Promise<EnrichResearchResult> {
   const logs: string[] = [];
+  onProgress?.({
+    stage: 'loading_papers',
+    percent: 10,
+    message: 'Loading papers missing abstracts...',
+  });
   const allPapers = await store.listPapers(contentId);
   const missingPapers = allPapers.filter((p) => !cleanNullableText(p.abstract));
 
@@ -140,6 +146,12 @@ export async function runEnrichResearch(
 
   for (let i = 0; i < missingPapers.length; i++) {
     const paper = missingPapers[i];
+    const pct = 15 + Math.round(((i + 1) / Math.max(missingPapers.length, 1)) * 75);
+    onProgress?.({
+      stage: 'enriching',
+      percent: pct,
+      message: `Enriching paper ${i + 1} of ${missingPapers.length}...`,
+    });
     logs.push(`[${i + 1}/${missingPapers.length}] ${paper.title}`);
 
     if (!paper.doi) {

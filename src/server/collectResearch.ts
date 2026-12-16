@@ -272,12 +272,19 @@ async function collectCrossref(
   return { checked, saved };
 }
 
+export type PipelineProgressCallback = (update: {
+  stage: string;
+  percent: number;
+  message: string;
+}) => void;
+
 export async function runCollectResearch(options?: {
   contentId?: string;
   profileId?: string;
   customProfile?: TopicEvaluationProfile;
   searchPhrases?: string[];
   resultsPerSearch?: number;
+  onProgress?: PipelineProgressCallback;
 }): Promise<CollectResearchResult | null> {
   // Validate explicit profile overrides before touching queue state
   const explicitProfile =
@@ -320,6 +327,11 @@ export async function runCollectResearch(options?: {
   let crossrefSaved = 0;
 
   try {
+    options?.onProgress?.({
+      stage: 'collecting_openalex',
+      percent: 20,
+      message: `Querying OpenAlex for ${profile.displayName}...`,
+    });
     try {
       const oa = await collectOpenAlex(
         topicRecord.id,
@@ -337,6 +349,11 @@ export async function runCollectResearch(options?: {
       logs.push(`OpenAlex failed: ${msg}`);
     }
 
+    options?.onProgress?.({
+      stage: 'collecting_crossref',
+      percent: 55,
+      message: `Querying Crossref for ${profile.displayName}...`,
+    });
     try {
       const cr = await collectCrossref(
         topicRecord.id,
@@ -380,6 +397,12 @@ export async function runCollectResearch(options?: {
     if (providerErrors.length > 0) {
       notes += `\nProvider warnings:\n${providerErrors.join('\n')}`;
     }
+
+    options?.onProgress?.({
+      stage: 'saving_notes',
+      percent: 90,
+      message: 'Saving research collection notes...',
+    });
 
     await store.updateTopic(topicRecord.id, {
       research_notes: notes,

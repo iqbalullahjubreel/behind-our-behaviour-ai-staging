@@ -175,8 +175,14 @@ async function searchOpenAlex(paper: ResearchPaper, logs: string[]): Promise<Rec
 
 export async function runRecoverAbstracts(
   contentId = DEFAULT_CONTENT_ID,
+  onProgress?: (update: { stage: string; percent: number; message: string }) => void,
 ): Promise<RecoverAbstractsResult> {
   const logs: string[] = [];
+  onProgress?.({
+    stage: 'loading_papers',
+    percent: 10,
+    message: 'Scanning papers for missing abstracts...',
+  });
   const allPapers = await store.listPapers(contentId);
   const missingPapers = allPapers.filter((p) => !(p.abstract ?? '').trim());
 
@@ -187,6 +193,12 @@ export async function runRecoverAbstracts(
 
   for (let i = 0; i < missingPapers.length; i++) {
     const paper = missingPapers[i];
+    const pct = 15 + Math.round(((i + 1) / Math.max(missingPapers.length, 1)) * 75);
+    onProgress?.({
+      stage: 'recovering',
+      percent: pct,
+      message: `Recovering abstract ${i + 1} of ${missingPapers.length}...`,
+    });
     logs.push(`[${i + 1}/${missingPapers.length}] ${paper.title}`);
 
     let recovery = await searchCrossref(paper, logs);

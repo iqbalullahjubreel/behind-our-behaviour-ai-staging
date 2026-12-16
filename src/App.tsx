@@ -1,14 +1,17 @@
-import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   BookOpen,
   CheckCircle2,
   ClipboardCheck,
+  Clock,
   ExternalLink,
   FileSearch,
   FlaskConical,
   HelpCircle,
   Loader2,
   Plus,
+  RefreshCw,
   Search,
   Sparkles,
   XCircle,
@@ -72,6 +75,29 @@ interface AppState {
 }
 
 type PipelineStage = 'collect' | 'enrich' | 'recover' | 'evaluate';
+type JobStatus = 'queued' | 'running' | 'completed' | 'failed';
+
+interface JobProgress {
+  stage: string;
+  percent: number;
+  message: string;
+  updatedAt: string;
+}
+
+interface BackgroundJob {
+  id: string;
+  contentId: string;
+  operation: PipelineStage;
+  profileId: string;
+  evaluatorVersion: string | null;
+  status: JobStatus;
+  progress: JobProgress;
+  resultSummary: Record<string, unknown> | null;
+  error: string | null;
+  createdAt: string;
+  startedAt: string | null;
+  completedAt: string | null;
+}
 
 export default function App() {
   const [state, setState] = useState<AppState | null>(null);
@@ -92,6 +118,11 @@ export default function App() {
   const [filterStatus, setFilterStatus] = useState<'all' | ScreeningStatus | 'missing_abstract'>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedPaperId, setExpandedPaperId] = useState<string | null>(null);
+
+  const [jobs, setJobs] = useState<BackgroundJob[]>([]);
+  const [loadingJobs, setLoadingJobs] = useState<boolean>(false);
+  const [queuingStage, setQueuingStage] = useState<PipelineStage | null>(null);
+  const activeJobIdsRef = useRef<Set<string>>(new Set());
 
   const loadState = useCallback(async (contentId?: string) => {
     setLoadingState(true);
@@ -122,9 +153,55 @@ export default function App() {
     }
   }, []);
 
+  const loadJobs = useCallback(async (silent = false) => {
+    if (!silent) setLoadingJobs(true);
+    try {
+      const response = await fetch('/api/jobs?limit=20');
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || 'Unable to load background jobs.');
+      }
+      const nextJobs: BackgroundJob[] = Array.isArray(data.jobs) ? data.jobs : [];
+      setJobs(nextJobs);
+
+      const prevActive = activeJobIdsRef.current;
+      const nextActive = new Set(
+        nextJobs
+          .filter((j) => j.status === 'queued' || j.status === 'running')
+          .map((j) => j.id),
+      );
+      const finishedIds = Array.from(prevActive).filter((id) => !nextActive.has(id));
+      activeJobIdsRef.current = nextActive;
+
+      if (finishedIds.length > 0 && selectedContentId) {
+        void loadState(selectedContentId);
+      }
+    } catch (err) {
+      if (!silent) {
+        setErrorMessage(err instanceof Error ? err.message : 'Unable to load background jobs.');
+      }
+    } finally {
+      if (!silent) setLoadingJobs(false);
+    }
+  }, [loadState, selectedContentId]);
+
   useEffect(() => {
     void loadState();
-  }, [loadState]);
+    void loadJobs();
+  }, [loadState, loadJobs]);
+
+  const hasActiveJobs = useMemo(
+    () => jobs.some((j) => j.status === 'queued' || j.status === 'running'),
+    [jobs],
+  );
+
+  useEffect(() => {
+    if (!hasActiveJobs) return;
+    const timer = setInterval(() => {
+      void loadJobs(true);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [hasActiveJobs, loadJobs]);
 
   const activeTopic = useMemo(
     () => state?.queue.find((q) => q.id === selectedContentId) ?? state?.queue[0] ?? null,
@@ -285,6 +362,58 @@ export default function App() {
     }
   }
 
+  async function queueBackgroundJob(stage: PipelineStage) {
+    if (!selectedContentId) return;
+    setQueuingStage(stage);
+    setErrorMessage(null);
+    setStageSummary(null);
+
+    try {
+      let payload: Record<string, unknown> = {
+        operation: stage,
+        contentId: selectedContentId,
+      };
+
+      if (stage === 'collect') {
+        const phrases = searchPhrasesInput
+          .split('\n')
+          .map((line) => line.trim())
+          .filter(Boolean);
+        payload = {
+          ...payload,
+          profileId: selectedProfileId,
+          ...(phrases.length > 0 ? { searchPhrases: phrases } : {}),
+          resultsPerSearch,
+        };
+      } else if (stage === 'evaluate') {
+        payload =
+          selectedProfileId && selectedProfileId !== 'procrastination'
+            ? { ...payload, reevaluateAll, profileId: selectedProfileId }
+            : { ...payload, reevaluateAll };
+      }
+
+      const response = await fetch('/api/jobs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || 'Failed to queue background job.');
+      }
+
+      activeJobIdsRef.current.add(data.id);
+      setStageSummary(
+        `Queued background job ${String(data.id).slice(0, 8)} (${data.operation} / ${data.profileId}).`,
+      );
+      await loadJobs(true);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Failed to queue background job.');
+    } finally {
+      setQueuingStage(null);
+    }
+  }
+
   return (
     <div className="min-h-screen bg-stone-50 text-stone-900">
       <header className="border-b border-stone-200 bg-white">
@@ -413,9 +542,11 @@ export default function App() {
             description={`Queries OpenAlex & Crossref for ${activeProfile?.displayName ?? 'Procrastination'} literature and screens titles/abstracts.`}
             icon={<BookOpen className="h-4 w-4" />}
             running={runningStage === 'collect'}
+            queuing={queuingStage === 'collect'}
             disabled={runningStage !== null || loadingState}
             actionLabel="Run Collector"
             onRun={() => void runStage('collect')}
+            onQueueJob={() => void queueBackgroundJob('collect')}
           >
             <div className="mt-3 space-y-2">
               <label className="block text-xs font-medium text-stone-600">
@@ -447,9 +578,11 @@ export default function App() {
             description="Looks up papers missing abstracts by DOI via Crossref and OpenAlex to backfill metadata."
             icon={<Sparkles className="h-4 w-4" />}
             running={runningStage === 'enrich'}
+            queuing={queuingStage === 'enrich'}
             disabled={runningStage !== null || loadingState}
             actionLabel="Run Enricher"
             onRun={() => void runStage('enrich')}
+            onQueueJob={() => void queueBackgroundJob('enrich')}
           />
 
           <PipelineCard
@@ -458,9 +591,11 @@ export default function App() {
             description="Strict title, DOI, and publication-year matching (min 80 chars) to recover missing abstracts."
             icon={<FileSearch className="h-4 w-4" />}
             running={runningStage === 'recover'}
+            queuing={queuingStage === 'recover'}
             disabled={runningStage !== null || loadingState}
             actionLabel="Recover Abstracts"
             onRun={() => void runStage('recover')}
+            onQueueJob={() => void queueBackgroundJob('recover')}
           />
 
           <PipelineCard
@@ -469,9 +604,11 @@ export default function App() {
             description={`Rule-based scoring (0–100) for ${activeProfile?.displayName ?? 'Procrastination'} signals and related concepts.`}
             icon={<ClipboardCheck className="h-4 w-4" />}
             running={runningStage === 'evaluate'}
+            queuing={queuingStage === 'evaluate'}
             disabled={runningStage !== null || loadingState}
             actionLabel="Evaluate Papers"
             onRun={() => void runStage('evaluate')}
+            onQueueJob={() => void queueBackgroundJob('evaluate')}
           >
             <label className="mt-3 flex items-center gap-2 text-xs text-stone-700">
               <input
@@ -483,6 +620,108 @@ export default function App() {
               Re-evaluate already scored papers
             </label>
           </PipelineCard>
+        </section>
+
+        {/* Background Jobs Monitor */}
+        <section className="rounded-lg border border-stone-200 bg-white">
+          <div className="flex flex-col gap-2 border-b border-stone-200 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-center gap-2">
+              <Activity className="h-4 w-4 text-stone-600" />
+              <h2 className="text-sm font-semibold text-stone-900">Background Jobs</h2>
+              <span className="text-xs text-stone-500">
+                In-memory queue (cleared on server restart)
+              </span>
+            </div>
+
+            <div className="flex items-center gap-2">
+              {hasActiveJobs && (
+                <span className="inline-flex items-center gap-1 text-xs font-medium text-blue-700">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  Polling active jobs
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => void loadJobs(false)}
+                disabled={loadingJobs}
+                className="inline-flex items-center gap-1 rounded border border-stone-300 px-2.5 py-1 text-xs font-medium text-stone-700 hover:bg-stone-100 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3 w-3 ${loadingJobs ? 'animate-spin' : ''}`} />
+                Refresh
+              </button>
+            </div>
+          </div>
+
+          {jobs.length === 0 ? (
+            <div className="px-4 py-6 text-center text-xs text-stone-500">
+              No background jobs queued yet. Use &ldquo;Queue Async Job&rdquo; on any pipeline stage above.
+            </div>
+          ) : (
+            <ul className="divide-y divide-stone-200">
+              {jobs.map((job) => (
+                <li key={job.id} className="px-4 py-3">
+                  <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        title={job.id}
+                        className="rounded bg-stone-100 px-1.5 py-0.5 font-mono text-[11px] font-medium text-stone-700"
+                      >
+                        #{job.id.slice(0, 8)}
+                      </span>
+                      <span className="text-xs font-semibold uppercase tracking-wide text-stone-900">
+                        {job.operation}
+                      </span>
+                      <span className="rounded bg-stone-100 px-1.5 py-0.5 text-[11px] text-stone-700">
+                        {job.profileId}
+                      </span>
+                      {job.evaluatorVersion && (
+                        <span className="rounded bg-stone-100 px-1.5 py-0.5 font-mono text-[10px] text-stone-600">
+                          {job.evaluatorVersion}
+                        </span>
+                      )}
+                      <JobStatusBadge status={job.status} />
+                    </div>
+
+                    <div className="flex items-center gap-3 text-[11px] text-stone-500">
+                      <span>{job.progress.percent}%</span>
+                      <span>Created {new Date(job.createdAt).toLocaleTimeString()}</span>
+                    </div>
+                  </div>
+
+                  <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-stone-100">
+                    <div
+                      className={`h-full transition-all duration-300 ${
+                        job.status === 'failed'
+                          ? 'bg-red-500'
+                          : job.status === 'completed'
+                            ? 'bg-emerald-600'
+                            : 'bg-stone-800'
+                      }`}
+                      style={{ width: `${job.progress.percent}%` }}
+                    />
+                  </div>
+
+                  <div className="mt-1.5 flex flex-col gap-1 text-xs text-stone-600 sm:flex-row sm:items-center sm:justify-between">
+                    <span>
+                      <span className="font-medium text-stone-700">{job.progress.stage}:</span>{' '}
+                      {job.progress.message}
+                    </span>
+                    {job.resultSummary && (
+                      <span className="font-mono text-[11px] text-stone-500">
+                        {formatJobSummary(job.operation, job.resultSummary)}
+                      </span>
+                    )}
+                  </div>
+
+                  {job.error && (
+                    <p className="mt-1.5 rounded border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs text-red-700">
+                      {job.error}
+                    </p>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
         </section>
 
         {/* Papers List */}
@@ -664,9 +903,11 @@ function PipelineCard({
   description,
   icon,
   running,
+  queuing,
   disabled,
   actionLabel,
   onRun,
+  onQueueJob,
   children,
 }: {
   step: string;
@@ -674,9 +915,11 @@ function PipelineCard({
   description: string;
   icon: React.ReactNode;
   running: boolean;
+  queuing: boolean;
   disabled: boolean;
   actionLabel: string;
   onRun: () => void;
+  onQueueJob: () => void;
   children?: React.ReactNode;
 }) {
   return (
@@ -694,25 +937,92 @@ function PipelineCard({
         {children}
       </div>
 
-      <button
-        type="button"
-        onClick={onRun}
-        disabled={disabled}
-        className="mt-4 inline-flex w-full items-center justify-center gap-2 rounded-md bg-stone-900 px-3 py-2 text-xs font-medium text-white hover:bg-stone-800 disabled:cursor-not-allowed disabled:opacity-50"
-      >
-        {running ? (
-          <>
-            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            Running...
-          </>
-        ) : (
-          <>
-            <FlaskConical className="h-3.5 w-3.5" />
-            {actionLabel}
-          </>
-        )}
-      </button>
+      <div className="mt-4 space-y-2">
+        <button
+          type="button"
+          onClick={onRun}
+          disabled={disabled}
+          className="inline-flex w-full items-center justify-center gap-2 rounded-md bg-stone-900 px-3 py-2 text-xs font-medium text-white hover:bg-stone-800 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          {running ? (
+            <>
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              Running...
+            </>
+          ) : (
+            <>
+              <FlaskConical className="h-3.5 w-3.5" />
+              {actionLabel}
+            </>
+          )}
+        </button>
+
+        <button
+          type="button"
+          onClick={onQueueJob}
+          disabled={queuing}
+          className="inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-stone-300 bg-white px-3 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-50 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          {queuing ? (
+            <>
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              Queuing...
+            </>
+          ) : (
+            <>
+              <Clock className="h-3.5 w-3.5" />
+              Queue Async Job
+            </>
+          )}
+        </button>
+      </div>
     </div>
+  );
+}
+
+function formatJobSummary(operation: PipelineStage, summary: Record<string, unknown>): string {
+  if (operation === 'collect') {
+    return `Saved ${summary.totalSaved ?? 0} (OA ${summary.openalexSaved ?? 0}, CR ${summary.crossrefSaved ?? 0})`;
+  }
+  if (operation === 'enrich') {
+    return `Enriched ${summary.enriched ?? 0}/${summary.totalMissing ?? 0} (${summary.noDoi ?? 0} no DOI)`;
+  }
+  if (operation === 'recover') {
+    return `Recovered ${summary.recovered ?? 0}/${summary.missingFound ?? 0}`;
+  }
+  return `Scored ${summary.newEvaluations ?? 0} (R:${summary.relevant ?? 0} U:${summary.uncertain ?? 0} I:${summary.irrelevant ?? 0})`;
+}
+
+function JobStatusBadge({ status }: { status: JobStatus }) {
+  if (status === 'completed') {
+    return (
+      <span className="inline-flex items-center gap-1 rounded bg-emerald-100 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
+        <CheckCircle2 className="h-3 w-3" />
+        Completed
+      </span>
+    );
+  }
+  if (status === 'running') {
+    return (
+      <span className="inline-flex items-center gap-1 rounded bg-blue-100 px-2 py-0.5 text-[11px] font-medium text-blue-800">
+        <Loader2 className="h-3 w-3 animate-spin" />
+        Running
+      </span>
+    );
+  }
+  if (status === 'failed') {
+    return (
+      <span className="inline-flex items-center gap-1 rounded bg-red-100 px-2 py-0.5 text-[11px] font-medium text-red-800">
+        <XCircle className="h-3 w-3" />
+        Failed
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center gap-1 rounded bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-800">
+      <Clock className="h-3 w-3" />
+      Queued
+    </span>
   );
 }
 

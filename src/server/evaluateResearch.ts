@@ -266,6 +266,7 @@ export async function runEvaluateResearch(options?: {
   profileId?: string;
   customProfile?: TopicEvaluationProfile;
   evaluatorVersion?: EvaluatorVersion;
+  onProgress?: (update: { stage: string; percent: number; message: string }) => void;
 }): Promise<EvaluateResearchResult> {
   const contentId = options?.contentId || DEFAULT_CONTENT_ID;
   const reevaluateAll = options?.reevaluateAll ?? false;
@@ -292,6 +293,11 @@ export async function runEvaluateResearch(options?: {
   const logs: string[] = [];
   logs.push(`Evaluator: ${evaluatorVersion} (profile: ${profile.id})`);
   logs.push('Loading research papers...');
+  options?.onProgress?.({
+    stage: 'loading_papers',
+    percent: 20,
+    message: `Loading papers for ${profile.displayName} (${evaluatorVersion})...`,
+  });
   const papers = await store.listPapers(contentId);
   logs.push(`Research papers loaded: ${papers.length}`);
 
@@ -318,6 +324,12 @@ export async function runEvaluateResearch(options?: {
   const results: ResearchEvaluation[] = [];
   let skipped = 0;
   let preservedHistorical = 0;
+
+  options?.onProgress?.({
+    stage: 'scoring',
+    percent: 60,
+    message: `Scoring ${papers.length} paper(s) with ${evaluatorVersion}...`,
+  });
 
   for (const paper of papers) {
     const existing = existingMap.get(paper.id);
@@ -352,6 +364,11 @@ export async function runEvaluateResearch(options?: {
   }
 
   if (results.length > 0) {
+    options?.onProgress?.({
+      stage: 'saving_evaluations',
+      percent: 90,
+      message: `Saving ${results.length} evaluation(s)...`,
+    });
     logs.push(`Saving ${results.length} evaluations...`);
     await store.saveEvaluations(results);
     logs.push('Evaluations saved successfully.');
