@@ -1,6 +1,7 @@
 import request from 'supertest';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../server.js';
+import { MockTestAuthProvider } from '../src/server/auth.js';
 import { loadServerConfig } from '../src/server/config.js';
 import { DEFAULT_CONTENT_ID, resetMockStoreForTests } from '../src/server/store.js';
 import * as textUtils from '../src/server/textUtils.js';
@@ -14,11 +15,18 @@ function jsonResponse(body: unknown, status = 200): Response {
 
 describe('Express API integration tests', () => {
   const testConfig = loadServerConfig({ APP_ENV: 'staging', NODE_ENV: 'test' });
-  const app = createApp({ config: testConfig, registerFallbacks: true });
+  const authProvider = new MockTestAuthProvider();
+  const app = createApp({ config: testConfig, registerFallbacks: true, authProvider });
+  let authToken = '';
 
-  beforeEach(() => {
+  beforeEach(async () => {
     resetMockStoreForTests();
+    authProvider.reset();
     vi.spyOn(textUtils, 'sleep').mockResolvedValue(undefined);
+    const loginRes = await request(app)
+      .post('/api/auth/login')
+      .send({ identityId: 'test-researcher' });
+    authToken = loginRes.body.token;
   });
 
   it('GET /api/health returns staging status without exposing secrets', async () => {
@@ -32,7 +40,9 @@ describe('Express API integration tests', () => {
   });
 
   it('GET /api/state returns seeded queue, papers with evaluations, and concepts', async () => {
-    const res = await request(app).get('/api/state');
+    const res = await request(app)
+      .get('/api/state')
+      .set('Authorization', `Bearer ${authToken}`);
     expect(res.status).toBe(200);
     expect(res.body.activeContentId).toBe(DEFAULT_CONTENT_ID);
     expect(res.body.supabaseConfigured).toBe(false);
@@ -43,18 +53,24 @@ describe('Express API integration tests', () => {
   });
 
   it('POST /api/queue validates input and creates a queued topic', async () => {
-    const badRes = await request(app).post('/api/queue').send({ topic: '   ' });
+    const badRes = await request(app)
+      .post('/api/queue')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({ topic: '   ' });
     expect(badRes.status).toBe(400);
     expect(badRes.body.error).toBe('Topic is required.');
 
     const goodRes = await request(app)
       .post('/api/queue')
+      .set('Authorization', `Bearer ${authToken}`)
       .send({ topic: 'Habit Loops & Procrastination' });
     expect(goodRes.status).toBe(201);
     expect(goodRes.body.topic).toBe('Habit Loops & Procrastination');
     expect(goodRes.body.status).toBe('queued');
 
-    const stateRes = await request(app).get(`/api/state?contentId=${goodRes.body.id}`);
+    const stateRes = await request(app)
+      .get(`/api/state?contentId=${goodRes.body.id}`)
+      .set('Authorization', `Bearer ${authToken}`);
     expect(stateRes.status).toBe(200);
     expect(stateRes.body.activeContentId).toBe(goodRes.body.id);
     expect(stateRes.body.queue).toHaveLength(2);
@@ -63,6 +79,7 @@ describe('Express API integration tests', () => {
   it('POST /api/pipeline/* executes mocked collect, enrich, recover, and evaluate flows', async () => {
     const notFoundCollect = await request(app)
       .post('/api/pipeline/collect')
+      .set('Authorization', `Bearer ${authToken}`)
       .send({ contentId: 'missing-topic-id' });
     expect(notFoundCollect.status).toBe(404);
 
@@ -109,28 +126,34 @@ describe('Express API integration tests', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
 
-    const collectRes = await request(app).post('/api/pipeline/collect').send({
-      contentId: DEFAULT_CONTENT_ID,
-      searchPhrases: ['procrastination and task aversiveness'],
-      resultsPerSearch: 3,
-    });
+    const collectRes = await request(app)
+      .post('/api/pipeline/collect')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        contentId: DEFAULT_CONTENT_ID,
+        searchPhrases: ['procrastination and task aversiveness'],
+        resultsPerSearch: 3,
+      });
     expect(collectRes.status).toBe(200);
     expect(collectRes.body.totalSaved).toBe(1);
 
     const enrichRes = await request(app)
       .post('/api/pipeline/enrich')
+      .set('Authorization', `Bearer ${authToken}`)
       .send({ contentId: DEFAULT_CONTENT_ID });
     expect(enrichRes.status).toBe(200);
     expect(enrichRes.body.enriched).toBe(1);
 
     const recoverRes = await request(app)
       .post('/api/pipeline/recover')
+      .set('Authorization', `Bearer ${authToken}`)
       .send({ contentId: DEFAULT_CONTENT_ID });
     expect(recoverRes.status).toBe(200);
     expect(recoverRes.body.missingFound).toBe(3);
 
     const evalRes = await request(app)
       .post('/api/pipeline/evaluate')
+      .set('Authorization', `Bearer ${authToken}`)
       .send({ contentId: DEFAULT_CONTENT_ID, reevaluateAll: false });
     expect(evalRes.status).toBe(200);
     expect(evalRes.body.newEvaluations).toBe(5);
@@ -145,7 +168,9 @@ describe('Express API integration tests', () => {
   });
 
   it('exposes topic profiles in /api/state and validates profileId across queue, collect, and evaluate', async () => {
-    const stateRes = await request(app).get('/api/state');
+    const stateRes = await request(app)
+      .get('/api/state')
+      .set('Authorization', `Bearer ${authToken}`);
     expect(stateRes.status).toBe(200);
     expect(stateRes.body.defaultTopicProfileId).toBe('procrastination');
     expect(stateRes.body.topicProfiles.map((p: { id: string }) => p.id)).toEqual([
@@ -158,16 +183,19 @@ describe('Express API integration tests', () => {
 
     const invalidQueue = await request(app)
       .post('/api/queue')
+      .set('Authorization', `Bearer ${authToken}`)
       .send({ topic: 'Bad Profile Topic', profileId: 'not-a-topic' });
     expect(invalidQueue.status).toBe(400);
 
     const invalidCollect = await request(app)
       .post('/api/pipeline/collect')
+      .set('Authorization', `Bearer ${authToken}`)
       .send({ contentId: DEFAULT_CONTENT_ID, profileId: 'does-not-exist' });
     expect(invalidCollect.status).toBe(400);
 
     const invalidEval = await request(app)
       .post('/api/pipeline/evaluate')
+      .set('Authorization', `Bearer ${authToken}`)
       .send({
         contentId: DEFAULT_CONTENT_ID,
         customProfile: { id: '', displayName: '' },
@@ -176,6 +204,7 @@ describe('Express API integration tests', () => {
 
     const queueRes = await request(app)
       .post('/api/queue')
+      .set('Authorization', `Bearer ${authToken}`)
       .send({ topic: 'Social Anxiety Mechanisms', profileId: 'social-anxiety' });
     expect(queueRes.status).toBe(201);
     expect(queueRes.body.topic_profile_id).toBe('social-anxiety');
@@ -221,20 +250,26 @@ describe('Express API integration tests', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
 
-    const collectRes = await request(app).post('/api/pipeline/collect').send({
-      contentId: queueRes.body.id,
-      profileId: 'social-anxiety',
-      searchPhrases: ['social anxiety and fear of negative evaluation'],
-      resultsPerSearch: 2,
-    });
+    const collectRes = await request(app)
+      .post('/api/pipeline/collect')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        contentId: queueRes.body.id,
+        profileId: 'social-anxiety',
+        searchPhrases: ['social anxiety and fear of negative evaluation'],
+        resultsPerSearch: 2,
+      });
     expect(collectRes.status).toBe(200);
     expect(collectRes.body.profileId).toBe('social-anxiety');
     expect(collectRes.body.totalSaved).toBe(1);
 
-    const evalRes = await request(app).post('/api/pipeline/evaluate').send({
-      contentId: queueRes.body.id,
-      profileId: 'social-anxiety',
-    });
+    const evalRes = await request(app)
+      .post('/api/pipeline/evaluate')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        contentId: queueRes.body.id,
+        profileId: 'social-anxiety',
+      });
     expect(evalRes.status).toBe(200);
     expect(evalRes.body.evaluatorVersion).toBe('topic-configurable-v2');
     expect(evalRes.body.profileId).toBe('social-anxiety');

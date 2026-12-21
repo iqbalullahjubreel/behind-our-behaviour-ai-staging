@@ -1,6 +1,7 @@
 import request from 'supertest';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../server.js';
+import { MockTestAuthProvider } from '../src/server/auth.js';
 import { loadServerConfig } from '../src/server/config.js';
 import {
   BackgroundJob,
@@ -25,12 +26,15 @@ function jsonResponse(body: unknown, status = 200): Response {
 
 async function waitForJobTerminalState(
   app: ReturnType<typeof createApp>,
+  authToken: string,
   jobId: string,
   timeoutMs = 3000,
 ): Promise<BackgroundJob> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const res = await request(app).get(`/api/jobs/${jobId}`);
+    const res = await request(app)
+      .get(`/api/jobs/${jobId}`)
+      .set('Authorization', `Bearer ${authToken}`);
     if (res.status === 200 && (res.body.status === 'completed' || res.body.status === 'failed')) {
       return res.body as BackgroundJob;
     }
@@ -41,11 +45,14 @@ async function waitForJobTerminalState(
 
 describe('Background job system (Stage 1D Parts 1 & 2)', () => {
   const testConfig = loadServerConfig({ APP_ENV: 'staging', NODE_ENV: 'test' });
-  const app = createApp({ config: testConfig, registerFallbacks: true });
+  const authProvider = new MockTestAuthProvider();
+  const app = createApp({ config: testConfig, registerFallbacks: true, authProvider });
+  let authToken = '';
 
-  beforeEach(() => {
+  beforeEach(async () => {
     resetMockStoreForTests();
     resetJobsForTests();
+    authProvider.reset();
     configureJobSystem({
       baseRetryDelayMs: 15,
       maxRetryDelayMs: 60,
@@ -53,13 +60,20 @@ describe('Background job system (Stage 1D Parts 1 & 2)', () => {
       leaseTimeoutMs: 5000,
     });
     vi.spyOn(textUtils, 'sleep').mockResolvedValue(undefined);
+    const loginRes = await request(app)
+      .post('/api/auth/login')
+      .send({ identityId: 'test-researcher' });
+    authToken = loginRes.body.token;
   });
 
   it('creates jobs asynchronously and immediately returns HTTP 202 with Part 1 & Part 2 status fields', async () => {
-    const res = await request(app).post('/api/jobs').send({
-      operation: 'evaluate',
-      contentId: DEFAULT_CONTENT_ID,
-    });
+    const res = await request(app)
+      .post('/api/jobs')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        operation: 'evaluate',
+        contentId: DEFAULT_CONTENT_ID,
+      });
 
     expect(res.status).toBe(202);
     expect(typeof res.body.id).toBe('string');
@@ -69,6 +83,7 @@ describe('Background job system (Stage 1D Parts 1 & 2)', () => {
     expect(res.body.contentId).toBe(DEFAULT_CONTENT_ID);
     expect(res.body.profileId).toBe('procrastination');
     expect(res.body.evaluatorVersion).toBe('rule-based-v1');
+    expect(res.body.createdBy).toEqual({ userId: 'test-researcher', role: 'RESEARCHER' });
     expect(res.body.retryCount).toBe(0);
     expect(res.body.maxRetries).toBe(2);
     expect(res.body.nextRetryAt).toBeNull();
@@ -79,7 +94,7 @@ describe('Background job system (Stage 1D Parts 1 & 2)', () => {
     expect(res.body.startedAt).toBeNull();
     expect(res.body.completedAt).toBeNull();
 
-    const finished = await waitForJobTerminalState(app, res.body.id);
+    const finished = await waitForJobTerminalState(app, authToken, res.body.id);
     expect(finished.status).toBe('completed');
     expect(finished.lockStatus).toBe('released');
     expect(finished.startedAt).toBeTruthy();
@@ -133,47 +148,59 @@ describe('Background job system (Stage 1D Parts 1 & 2)', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
 
-    const collectStart = await request(app).post('/api/jobs').send({
-      operation: 'collect',
-      contentId: topic.id,
-      profileId: 'social-anxiety',
-      searchPhrases: ['social anxiety and fear of negative evaluation'],
-      resultsPerSearch: 2,
-    });
+    const collectStart = await request(app)
+      .post('/api/jobs')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        operation: 'collect',
+        contentId: topic.id,
+        profileId: 'social-anxiety',
+        searchPhrases: ['social anxiety and fear of negative evaluation'],
+        resultsPerSearch: 2,
+      });
     expect(collectStart.status).toBe(202);
-    const collectDone = await waitForJobTerminalState(app, collectStart.body.id);
+    const collectDone = await waitForJobTerminalState(app, authToken, collectStart.body.id);
     expect(collectDone.status).toBe('completed');
     expect(collectDone.resultSummary).toMatchObject({
       profileId: 'social-anxiety',
       totalSaved: 1,
     });
 
-    const enrichStart = await request(app).post('/api/jobs').send({
-      operation: 'enrich',
-      contentId: topic.id,
-    });
+    const enrichStart = await request(app)
+      .post('/api/jobs')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        operation: 'enrich',
+        contentId: topic.id,
+      });
     expect(enrichStart.status).toBe(202);
-    const enrichDone = await waitForJobTerminalState(app, enrichStart.body.id);
+    const enrichDone = await waitForJobTerminalState(app, authToken, enrichStart.body.id);
     expect(enrichDone.status).toBe('completed');
     expect(enrichDone.resultSummary).toMatchObject({ totalMissing: 1, enriched: 1 });
 
-    const recoverStart = await request(app).post('/api/jobs').send({
-      operation: 'recover',
-      contentId: topic.id,
-    });
+    const recoverStart = await request(app)
+      .post('/api/jobs')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        operation: 'recover',
+        contentId: topic.id,
+      });
     expect(recoverStart.status).toBe(202);
-    const recoverDone = await waitForJobTerminalState(app, recoverStart.body.id);
+    const recoverDone = await waitForJobTerminalState(app, authToken, recoverStart.body.id);
     expect(recoverDone.status).toBe('completed');
     expect(recoverDone.resultSummary).toMatchObject({ missingFound: 0, recovered: 0 });
 
-    const evalStart = await request(app).post('/api/jobs').send({
-      operation: 'evaluate',
-      contentId: topic.id,
-      profileId: 'social-anxiety',
-    });
+    const evalStart = await request(app)
+      .post('/api/jobs')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        operation: 'evaluate',
+        contentId: topic.id,
+        profileId: 'social-anxiety',
+      });
     expect(evalStart.status).toBe(202);
     expect(evalStart.body.evaluatorVersion).toBe('topic-configurable-v2');
-    const evalDone = await waitForJobTerminalState(app, evalStart.body.id);
+    const evalDone = await waitForJobTerminalState(app, authToken, evalStart.body.id);
     expect(evalDone.status).toBe('completed');
     expect(evalDone.resultSummary).toMatchObject({
       evaluatorVersion: 'topic-configurable-v2',
@@ -201,12 +228,15 @@ describe('Background job system (Stage 1D Parts 1 & 2)', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
 
-    const startRes = await request(app).post('/api/jobs').send({
-      operation: 'collect',
-      contentId: DEFAULT_CONTENT_ID,
-      searchPhrases: ['procrastination'],
-      resultsPerSearch: 1,
-    });
+    const startRes = await request(app)
+      .post('/api/jobs')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        operation: 'collect',
+        contentId: DEFAULT_CONTENT_ID,
+        searchPhrases: ['procrastination'],
+        resultsPerSearch: 1,
+      });
     expect(startRes.status).toBe(202);
 
     let snapshot: BackgroundJob | null = null;
@@ -225,7 +255,7 @@ describe('Background job system (Stage 1D Parts 1 & 2)', () => {
     expect(snapshot?.leaseExpiresAt).toBeTruthy();
 
     releaseFetch();
-    const done = await waitForJobTerminalState(app, startRes.body.id);
+    const done = await waitForJobTerminalState(app, authToken, startRes.body.id);
     expect(done.status).toBe('completed');
     expect(done.lockStatus).toBe('released');
   });
@@ -254,8 +284,8 @@ describe('Background job system (Stage 1D Parts 1 & 2)', () => {
     };
 
     const [res1, res2] = await Promise.all([
-      request(app).post('/api/jobs').send(payload),
-      request(app).post('/api/jobs').send(payload),
+      request(app).post('/api/jobs').set('Authorization', `Bearer ${authToken}`).send(payload),
+      request(app).post('/api/jobs').set('Authorization', `Bearer ${authToken}`).send(payload),
     ]);
 
     const statuses = [res1.status, res2.status].sort();
@@ -269,12 +299,15 @@ describe('Background job system (Stage 1D Parts 1 & 2)', () => {
     expect(conflict.body.error).toContain('already');
 
     releaseFetch();
-    await waitForJobTerminalState(app, accepted.body.id);
+    await waitForJobTerminalState(app, authToken, accepted.body.id);
 
     // Once completed and lock released, a subsequent identical request is allowed
-    const afterRes = await request(app).post('/api/jobs').send(payload);
+    const afterRes = await request(app)
+      .post('/api/jobs')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send(payload);
     expect(afterRes.status).toBe(202);
-    await waitForJobTerminalState(app, afterRes.body.id);
+    await waitForJobTerminalState(app, authToken, afterRes.body.id);
   });
 
   it('rejects conflicting pipeline stages on the same contentId with HTTP 409', async () => {
@@ -295,31 +328,40 @@ describe('Background job system (Stage 1D Parts 1 & 2)', () => {
       }),
     );
 
-    const collectRes = await request(app).post('/api/jobs').send({
-      operation: 'collect',
-      contentId: DEFAULT_CONTENT_ID,
-      searchPhrases: ['procrastination'],
-    });
+    const collectRes = await request(app)
+      .post('/api/jobs')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        operation: 'collect',
+        contentId: DEFAULT_CONTENT_ID,
+        searchPhrases: ['procrastination'],
+      });
     expect(collectRes.status).toBe(202);
 
-    const conflictingEval = await request(app).post('/api/jobs').send({
-      operation: 'evaluate',
-      contentId: DEFAULT_CONTENT_ID,
-    });
+    const conflictingEval = await request(app)
+      .post('/api/jobs')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        operation: 'evaluate',
+        contentId: DEFAULT_CONTENT_ID,
+      });
     expect(conflictingEval.status).toBe(409);
     expect(conflictingEval.body.conflictingJobId).toBe(collectRes.body.id);
     expect(conflictingEval.body.conflictType).toBe('stage_lock_conflict');
     expect(conflictingEval.body.lockKey).toBe(`content:${DEFAULT_CONTENT_ID}`);
 
-    const conflictingRecover = await request(app).post('/api/jobs').send({
-      operation: 'recover',
-      contentId: DEFAULT_CONTENT_ID,
-    });
+    const conflictingRecover = await request(app)
+      .post('/api/jobs')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        operation: 'recover',
+        contentId: DEFAULT_CONTENT_ID,
+      });
     expect(conflictingRecover.status).toBe(409);
     expect(conflictingRecover.body.conflictingJobId).toBe(collectRes.body.id);
 
     releaseFetch();
-    await waitForJobTerminalState(app, collectRes.body.id);
+    await waitForJobTerminalState(app, authToken, collectRes.body.id);
     expect(getActiveLockSnapshot()).toHaveLength(0);
   });
 
@@ -345,14 +387,17 @@ describe('Background job system (Stage 1D Parts 1 & 2)', () => {
   });
 
   it('handles permanent errors without retry and releases locks after failure', async () => {
-    const startRes = await request(app).post('/api/jobs').send({
-      operation: 'collect',
-      contentId: 'missing-content-id',
-      profileId: 'habit-formation',
-    });
+    const startRes = await request(app)
+      .post('/api/jobs')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        operation: 'collect',
+        contentId: 'missing-content-id',
+        profileId: 'habit-formation',
+      });
     expect(startRes.status).toBe(202);
 
-    const failed = await waitForJobTerminalState(app, startRes.body.id);
+    const failed = await waitForJobTerminalState(app, authToken, startRes.body.id);
     expect(failed.status).toBe('failed');
     expect(failed.retryCount).toBe(0);
     expect(failed.nextRetryAt).toBeNull();
@@ -398,13 +443,16 @@ describe('Background job system (Stage 1D Parts 1 & 2)', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
 
-    const startRes = await request(app).post('/api/jobs').send({
-      operation: 'collect',
-      contentId: DEFAULT_CONTENT_ID,
-      searchPhrases: ['procrastination and emotion regulation'],
-      resultsPerSearch: 2,
-      maxRetries: 2,
-    });
+    const startRes = await request(app)
+      .post('/api/jobs')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        operation: 'collect',
+        contentId: DEFAULT_CONTENT_ID,
+        searchPhrases: ['procrastination and emotion regulation'],
+        resultsPerSearch: 2,
+        maxRetries: 2,
+      });
     expect(startRes.status).toBe(202);
 
     // Observe retry scheduled state briefly
@@ -420,7 +468,7 @@ describe('Background job system (Stage 1D Parts 1 & 2)', () => {
       await new Promise((r) => setTimeout(r, 5));
     }
 
-    const done = await waitForJobTerminalState(app, startRes.body.id);
+    const done = await waitForJobTerminalState(app, authToken, startRes.body.id);
     expect(done.status).toBe('completed');
     expect(done.retryCount).toBe(1);
     expect(done.nextRetryAt).toBeNull();
@@ -440,15 +488,18 @@ describe('Background job system (Stage 1D Parts 1 & 2)', () => {
       vi.fn(async () => new Response('Service Unavailable', { status: 503 })),
     );
 
-    const startRes = await request(app).post('/api/jobs').send({
-      operation: 'collect',
-      contentId: DEFAULT_CONTENT_ID,
-      searchPhrases: ['procrastination'],
-      maxRetries: 2,
-    });
+    const startRes = await request(app)
+      .post('/api/jobs')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        operation: 'collect',
+        contentId: DEFAULT_CONTENT_ID,
+        searchPhrases: ['procrastination'],
+        maxRetries: 2,
+      });
     expect(startRes.status).toBe(202);
 
-    const failed = await waitForJobTerminalState(app, startRes.body.id);
+    const failed = await waitForJobTerminalState(app, authToken, startRes.body.id);
     expect(failed.status).toBe('failed');
     expect(failed.retryCount).toBe(2);
     expect(failed.maxRetries).toBe(2);
@@ -472,13 +523,16 @@ describe('Background job system (Stage 1D Parts 1 & 2)', () => {
     expect(healthyLock).toEqual({ ok: true });
 
     // Stale job currently blocks DEFAULT_CONTENT_ID
-    const blockedRes = await request(app).post('/api/jobs').send({
-      operation: 'evaluate',
-      contentId: DEFAULT_CONTENT_ID,
-    });
+    const blockedRes = await request(app)
+      .post('/api/jobs')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        operation: 'evaluate',
+        contentId: DEFAULT_CONTENT_ID,
+      });
     // Triggering POST /api/jobs runs stale recovery first, freeing the abandoned lock
     expect(blockedRes.status).toBe(202);
-    await waitForJobTerminalState(app, blockedRes.body.id);
+    await waitForJobTerminalState(app, authToken, blockedRes.body.id);
 
     const recoveredSnapshot = getBackgroundJob(staleJob.id);
     expect(recoveredSnapshot?.status).toBe('failed');
@@ -500,34 +554,52 @@ describe('Background job system (Stage 1D Parts 1 & 2)', () => {
   });
 
   it('validates requests with HTTP 400 and returns HTTP 404 for unknown job IDs', async () => {
-    const badOp = await request(app).post('/api/jobs').send({ operation: 'publish' });
+    const badOp = await request(app)
+      .post('/api/jobs')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({ operation: 'publish' });
     expect(badOp.status).toBe(400);
 
-    const badProfile = await request(app).post('/api/jobs').send({
-      operation: 'evaluate',
-      profileId: 'non-existent-profile',
-    });
+    const badProfile = await request(app)
+      .post('/api/jobs')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        operation: 'evaluate',
+        profileId: 'non-existent-profile',
+      });
     expect(badProfile.status).toBe(400);
 
-    const badRetries = await request(app).post('/api/jobs').send({
-      operation: 'evaluate',
-      maxRetries: 99,
-    });
+    const badRetries = await request(app)
+      .post('/api/jobs')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        operation: 'evaluate',
+        maxRetries: 99,
+      });
     expect(badRetries.status).toBe(400);
 
-    const badVersion = await request(app).post('/api/jobs').send({
-      operation: 'evaluate',
-      evaluatorVersion: 'rule-based-v99',
-    });
+    const badVersion = await request(app)
+      .post('/api/jobs')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        operation: 'evaluate',
+        evaluatorVersion: 'rule-based-v99',
+      });
     expect(badVersion.status).toBe(400);
 
-    const badLimit = await request(app).get('/api/jobs?limit=500');
+    const badLimit = await request(app)
+      .get('/api/jobs?limit=500')
+      .set('Authorization', `Bearer ${authToken}`);
     expect(badLimit.status).toBe(400);
 
-    const badStatus = await request(app).get('/api/jobs?status=bogus');
+    const badStatus = await request(app)
+      .get('/api/jobs?status=bogus')
+      .set('Authorization', `Bearer ${authToken}`);
     expect(badStatus.status).toBe(400);
 
-    const notFound = await request(app).get('/api/jobs/does-not-exist');
+    const notFound = await request(app)
+      .get('/api/jobs/does-not-exist')
+      .set('Authorization', `Bearer ${authToken}`);
     expect(notFound.status).toBe(404);
     expect(notFound.body).toEqual({ error: 'Job not found.' });
   });
@@ -554,19 +626,28 @@ describe('Background job system (Stage 1D Parts 1 & 2)', () => {
     });
 
     const [jobA, jobB, jobC] = await Promise.all([
-      request(app).post('/api/jobs').send({
-        operation: 'evaluate',
-        contentId: DEFAULT_CONTENT_ID,
-      }),
-      request(app).post('/api/jobs').send({
-        operation: 'evaluate',
-        contentId: habitTopic.id,
-        profileId: 'habit-formation',
-      }),
-      request(app).post('/api/jobs').send({
-        operation: 'recover',
-        contentId: decisionTopic.id,
-      }),
+      request(app)
+        .post('/api/jobs')
+        .set('Authorization', `Bearer ${authToken}`)
+        .send({
+          operation: 'evaluate',
+          contentId: DEFAULT_CONTENT_ID,
+        }),
+      request(app)
+        .post('/api/jobs')
+        .set('Authorization', `Bearer ${authToken}`)
+        .send({
+          operation: 'evaluate',
+          contentId: habitTopic.id,
+          profileId: 'habit-formation',
+        }),
+      request(app)
+        .post('/api/jobs')
+        .set('Authorization', `Bearer ${authToken}`)
+        .send({
+          operation: 'recover',
+          contentId: decisionTopic.id,
+        }),
     ]);
 
     expect(jobA.status).toBe(202);
@@ -575,9 +656,9 @@ describe('Background job system (Stage 1D Parts 1 & 2)', () => {
     expect(new Set([jobA.body.id, jobB.body.id, jobC.body.id]).size).toBe(3);
 
     const [doneA, doneB, doneC] = await Promise.all([
-      waitForJobTerminalState(app, jobA.body.id),
-      waitForJobTerminalState(app, jobB.body.id),
-      waitForJobTerminalState(app, jobC.body.id),
+      waitForJobTerminalState(app, authToken, jobA.body.id),
+      waitForJobTerminalState(app, authToken, jobB.body.id),
+      waitForJobTerminalState(app, authToken, jobC.body.id),
     ]);
 
     expect(doneA.status).toBe('completed');
@@ -587,19 +668,26 @@ describe('Background job system (Stage 1D Parts 1 & 2)', () => {
     expect(doneC.status).toBe('completed');
     expect(doneC.operation).toBe('recover');
 
-    const listPage1 = await request(app).get('/api/jobs?limit=2&offset=0');
+    const listPage1 = await request(app)
+      .get('/api/jobs?limit=2&offset=0')
+      .set('Authorization', `Bearer ${authToken}`);
     expect(listPage1.status).toBe(200);
     expect(listPage1.body.total).toBe(3);
     expect(listPage1.body.jobs).toHaveLength(2);
     expect(listPage1.body.persistence).toBe('in-memory');
 
-    const listPage2 = await request(app).get('/api/jobs?limit=2&offset=2');
+    const listPage2 = await request(app)
+      .get('/api/jobs?limit=2&offset=2')
+      .set('Authorization', `Bearer ${authToken}`);
     expect(listPage2.status).toBe(200);
     expect(listPage2.body.jobs).toHaveLength(1);
 
-    const syncEval = await request(app).post('/api/pipeline/evaluate').send({
-      contentId: DEFAULT_CONTENT_ID,
-    });
+    const syncEval = await request(app)
+      .post('/api/pipeline/evaluate')
+      .set('Authorization', `Bearer ${authToken}`)
+      .send({
+        contentId: DEFAULT_CONTENT_ID,
+      });
     expect(syncEval.status).toBe(200);
     expect(syncEval.body.evaluatorVersion).toBe('rule-based-v1');
     expect(syncEval.body.skipped).toBe(4);

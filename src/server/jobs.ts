@@ -23,6 +23,11 @@ export interface JobProgress {
   updatedAt: string;
 }
 
+export interface JobActor {
+  userId: string;
+  role: string;
+}
+
 export interface BackgroundJob {
   id: string;
   jobKey: string;
@@ -30,6 +35,7 @@ export interface BackgroundJob {
   operation: JobOperation;
   profileId: string;
   evaluatorVersion: EvaluatorVersion | null;
+  createdBy: JobActor | null;
   status: JobStatus;
   progress: JobProgress;
   retryCount: number;
@@ -524,6 +530,7 @@ function summarizeResult(
 function cloneJob(job: BackgroundJob): BackgroundJob {
   return {
     ...job,
+    createdBy: job.createdBy ? { ...job.createdBy } : null,
     lockKeys: [...job.lockKeys],
     progress: { ...job.progress },
     resultSummary: job.resultSummary ? { ...job.resultSummary } : null,
@@ -737,7 +744,10 @@ async function executeJob(job: BackgroundJob, params: NormalizedJobParams): Prom
   }
 }
 
-export function enqueueBackgroundJob(input: CreateJobInput): BackgroundJob {
+export function enqueueBackgroundJob(
+  input: CreateJobInput,
+  actor?: JobActor | null,
+): BackgroundJob {
   // Recover any expired running jobs before evaluating conflicts and locks
   recoverStaleJobs();
 
@@ -785,6 +795,7 @@ export function enqueueBackgroundJob(input: CreateJobInput): BackgroundJob {
     operation: params.operation,
     profileId: params.profile.id,
     evaluatorVersion: params.evaluatorVersion,
+    createdBy: actor ? { userId: actor.userId, role: actor.role } : null,
     status: 'queued',
     progress: {
       stage: 'queued',
@@ -912,6 +923,7 @@ export function createStaleJobForTests(overrides?: {
     operation,
     profileId: 'procrastination',
     evaluatorVersion: null,
+    createdBy: null,
     status: 'running',
     progress: {
       stage: operation,

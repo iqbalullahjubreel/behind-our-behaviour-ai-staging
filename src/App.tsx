@@ -1,6 +1,7 @@
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   BookOpen,
   CheckCircle2,
   ClipboardCheck,
@@ -10,14 +11,63 @@ import {
   FlaskConical,
   HelpCircle,
   Loader2,
+  Lock,
+  LogIn,
+  LogOut,
   Plus,
   RefreshCw,
   Search,
+  ShieldCheck,
   Sparkles,
+  UserCheck,
+  Users,
   XCircle,
 } from 'lucide-react';
 
 type ScreeningStatus = 'pending' | 'relevant' | 'uncertain' | 'irrelevant';
+type UserRole = 'ADMIN' | 'RESEARCHER' | 'VIEWER';
+
+type Permission =
+  | 'research:read'
+  | 'research:write'
+  | 'research:run'
+  | 'jobs:read'
+  | 'jobs:create'
+  | 'admin:read'
+  | 'admin:users:manage';
+
+interface AuthenticatedUser {
+  id: string;
+  email: string;
+  displayName: string;
+  role: UserRole;
+  provider: string;
+}
+
+interface TestIdentityDescriptor {
+  id: string;
+  email: string;
+  displayName: string;
+  role: UserRole;
+  description: string;
+}
+
+interface AuthSessionState {
+  authenticated: boolean;
+  provider: string;
+  isDevelopmentMock: boolean;
+  user: AuthenticatedUser | null;
+  permissions: Permission[];
+  expiresAt?: string | null;
+  availableTestIdentities?: TestIdentityDescriptor[];
+}
+
+interface AdminUsersResponse {
+  provider: string;
+  isDevelopmentMock: boolean;
+  rolePermissions: Record<UserRole, Permission[]>;
+  users: AuthenticatedUser[];
+}
 
 interface ContentQueueItem {
   id: string;
@@ -90,6 +140,7 @@ interface BackgroundJob {
   operation: PipelineStage;
   profileId: string;
   evaluatorVersion: string | null;
+  createdBy?: { userId: string; role: UserRole } | null;
   status: JobStatus;
   progress: JobProgress;
   retryCount: number;
@@ -106,9 +157,24 @@ interface BackgroundJob {
 }
 
 export default function App() {
+  // Keep bearer token strictly in JS/React memory (never localStorage/sessionStorage)
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const authTokenRef = useRef<string | null>(null);
+  const [session, setSession] = useState<AuthSessionState | null>(null);
+  const [loadingSession, setLoadingSession] = useState<boolean>(true);
+  const [loggingInId, setLoggingInId] = useState<string | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+
+  const [adminUsers, setAdminUsers] = useState<AuthenticatedUser[]>([]);
+  const [rolePermissions, setRolePermissions] = useState<Record<UserRole, Permission[]> | null>(
+    null,
+  );
+  const [loadingAdmin, setLoadingAdmin] = useState<boolean>(false);
+  const [updatingRoleUserId, setUpdatingRoleUserId] = useState<string | null>(null);
+
   const [state, setState] = useState<AppState | null>(null);
   const [selectedContentId, setSelectedContentId] = useState<string>('');
-  const [loadingState, setLoadingState] = useState<boolean>(true);
+  const [loadingState, setLoadingState] = useState<boolean>(false);
   const [runningStage, setRunningStage] = useState<PipelineStage | null>(null);
   const [stageSummary, setStageSummary] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -130,75 +196,186 @@ export default function App() {
   const [queuingStage, setQueuingStage] = useState<PipelineStage | null>(null);
   const activeJobIdsRef = useRef<Set<string>>(new Set());
 
-  const loadState = useCallback(async (contentId?: string) => {
-    setLoadingState(true);
+  const clearAuthenticatedSession = useCallback((notice?: string) => {
+    authTokenRef.current = null;
+    setAuthToken(null);
+    setSession((prev) =>
+      prev
+        ? {
+            ...prev,
+            authenticated: false,
+            user: null,
+            permissions: [],
+            expiresAt: null,
+          }
+        : null,
+    );
+    setState(null);
+    setJobs([]);
+    setAdminUsers([]);
+    activeJobIdsRef.current.clear();
+    setStageSummary(null);
     setErrorMessage(null);
-    try {
-      const qs = contentId ? `?contentId=${encodeURIComponent(contentId)}` : '';
-      const response = await fetch(`/api/state${qs}`);
-      const data: AppState & { error?: string } = await response.json();
-      if (!response.ok) {
-        throw new Error(data.error || 'Unable to load research state.');
-      }
-      setState(data);
-      setSelectedContentId(data.activeContentId);
-      const currentItem = data.queue.find((q) => q.id === data.activeContentId);
-      const itemProfileId =
-        currentItem?.topic_profile_id || data.defaultTopicProfileId || 'procrastination';
-      setSelectedProfileId(itemProfileId);
-      const matchingProfile = data.topicProfiles?.find((p) => p.id === itemProfileId);
-      setSearchPhrasesInput((prev) =>
-        prev
-          ? prev
-          : (matchingProfile?.searchPhrases ?? data.defaultSearchPhrases ?? []).join('\n'),
-      );
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Unable to load research state.');
-    } finally {
-      setLoadingState(false);
+    if (notice) {
+      setAuthNotice(notice);
     }
   }, []);
 
-  const loadJobs = useCallback(async (silent = false) => {
-    if (!silent) setLoadingJobs(true);
+  const apiFetch = useCallback(
+    async (input: string, init?: RequestInit): Promise<Response> => {
+      const headers = new Headers(init?.headers ?? {});
+      const token = authTokenRef.current;
+      if (token) {
+        headers.set('Authorization', `Bearer ${token}`);
+      }
+      const response = await fetch(input, {
+        ...init,
+        headers,
+      });
+      if (response.status === 401 && token) {
+        clearAuthenticatedSession(
+          'Your staging session expired or is no longer valid. Please sign in again.',
+        );
+      }
+      return response;
+    },
+    [clearAuthenticatedSession],
+  );
+
+  const loadSession = useCallback(async () => {
+    setLoadingSession(true);
     try {
-      const response = await fetch('/api/jobs?limit=20');
-      const data = await response.json();
+      const response = await apiFetch('/api/auth/session');
+      const data: AuthSessionState & { error?: string } = await response.json();
       if (!response.ok) {
-        throw new Error(data.error || 'Unable to load background jobs.');
+        clearAuthenticatedSession(data.error || 'Authentication session is invalid.');
+        return;
       }
-      const nextJobs: BackgroundJob[] = Array.isArray(data.jobs) ? data.jobs : [];
-      setJobs(nextJobs);
-
-      const prevActive = activeJobIdsRef.current;
-      const nextActive = new Set(
-        nextJobs
-          .filter((j) => j.status === 'queued' || j.status === 'running')
-          .map((j) => j.id),
-      );
-      const finishedIds = Array.from(prevActive).filter((id) => !nextActive.has(id));
-      activeJobIdsRef.current = nextActive;
-
-      if (finishedIds.length > 0 && selectedContentId) {
-        void loadState(selectedContentId);
-      }
+      setSession(data);
     } catch (err) {
-      if (!silent) {
-        setErrorMessage(err instanceof Error ? err.message : 'Unable to load background jobs.');
-      }
+      setAuthNotice(err instanceof Error ? err.message : 'Unable to check authentication session.');
     } finally {
-      if (!silent) setLoadingJobs(false);
+      setLoadingSession(false);
     }
-  }, [loadState, selectedContentId]);
+  }, [apiFetch, clearAuthenticatedSession]);
 
   useEffect(() => {
+    void loadSession();
+  }, [loadSession]);
+
+  const hasPermission = useCallback(
+    (permission: Permission): boolean =>
+      Boolean(session?.authenticated && session.permissions.includes(permission)),
+    [session],
+  );
+
+  const canWriteResearch = hasPermission('research:write');
+  const canRunResearch = hasPermission('research:run');
+  const canCreateJobs = hasPermission('jobs:create');
+  const canManageAdmin = hasPermission('admin:users:manage');
+  const isViewerOnly = Boolean(session?.authenticated && session.user?.role === 'VIEWER');
+
+  const loadState = useCallback(
+    async (contentId?: string) => {
+      if (!authTokenRef.current) return;
+      setLoadingState(true);
+      setErrorMessage(null);
+      try {
+        const qs = contentId ? `?contentId=${encodeURIComponent(contentId)}` : '';
+        const response = await apiFetch(`/api/state${qs}`);
+        const data: AppState & { error?: string } = await response.json();
+        if (!response.ok) {
+          throw new Error(data.error || 'Unable to load research state.');
+        }
+        setState(data);
+        setSelectedContentId(data.activeContentId);
+        const currentItem = data.queue.find((q) => q.id === data.activeContentId);
+        const itemProfileId =
+          currentItem?.topic_profile_id || data.defaultTopicProfileId || 'procrastination';
+        setSelectedProfileId(itemProfileId);
+        const matchingProfile = data.topicProfiles?.find((p) => p.id === itemProfileId);
+        setSearchPhrasesInput((prev) =>
+          prev
+            ? prev
+            : (matchingProfile?.searchPhrases ?? data.defaultSearchPhrases ?? []).join('\n'),
+        );
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : 'Unable to load research state.');
+      } finally {
+        setLoadingState(false);
+      }
+    },
+    [apiFetch],
+  );
+
+  const loadJobs = useCallback(
+    async (silent = false) => {
+      if (!authTokenRef.current) return;
+      if (!silent) setLoadingJobs(true);
+      try {
+        const response = await apiFetch('/api/jobs?limit=20');
+        const data = await response.json();
+        if (!response.ok) {
+          throw new Error(data.error || 'Unable to load background jobs.');
+        }
+        const nextJobs: BackgroundJob[] = Array.isArray(data.jobs) ? data.jobs : [];
+        setJobs(nextJobs);
+
+        const prevActive = activeJobIdsRef.current;
+        const nextActive = new Set(
+          nextJobs
+            .filter((j) => j.status === 'queued' || j.status === 'running')
+            .map((j) => j.id),
+        );
+        const finishedIds = Array.from(prevActive).filter((id) => !nextActive.has(id));
+        activeJobIdsRef.current = nextActive;
+
+        if (finishedIds.length > 0 && selectedContentId) {
+          void loadState(selectedContentId);
+        }
+      } catch (err) {
+        if (!silent) {
+          setErrorMessage(err instanceof Error ? err.message : 'Unable to load background jobs.');
+        }
+      } finally {
+        if (!silent) setLoadingJobs(false);
+      }
+    },
+    [apiFetch, loadState, selectedContentId],
+  );
+
+  const loadAdminUsers = useCallback(async () => {
+    if (!authTokenRef.current) return;
+    setLoadingAdmin(true);
+    try {
+      const response = await apiFetch('/api/admin/users');
+      const data: AdminUsersResponse & { error?: string } = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || 'Unable to load administration users.');
+      }
+      setAdminUsers(Array.isArray(data.users) ? data.users : []);
+      setRolePermissions(data.rolePermissions ?? null);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to load administration users.');
+    } finally {
+      setLoadingAdmin(false);
+    }
+  }, [apiFetch]);
+
+  useEffect(() => {
+    if (!session?.authenticated || !authToken) return;
     void loadState();
     void loadJobs();
-  }, [loadState, loadJobs]);
+    if (session.permissions.includes('admin:read')) {
+      void loadAdminUsers();
+    } else {
+      setAdminUsers([]);
+    }
+  }, [session?.authenticated, session?.permissions, authToken, loadState, loadJobs, loadAdminUsers]);
 
   const hasActiveJobs = useMemo(
-    () => jobs.some((j) => j.status === 'queued' || j.status === 'running'),
-    [jobs],
+    () => Boolean(session?.authenticated) && jobs.some((j) => j.status === 'queued' || j.status === 'running'),
+    [jobs, session?.authenticated],
   );
 
   useEffect(() => {
@@ -208,6 +385,77 @@ export default function App() {
     }, 1000);
     return () => clearInterval(timer);
   }, [hasActiveJobs, loadJobs]);
+
+  async function handleDevLogin(identityId: string) {
+    setLoggingInId(identityId);
+    setAuthNotice(null);
+    setErrorMessage(null);
+    try {
+      const response = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identityId }),
+      });
+      const data = await response.json();
+      if (!response.ok || !data.token) {
+        throw new Error(data.error || 'Failed to sign in with development test identity.');
+      }
+      authTokenRef.current = data.token;
+      setAuthToken(data.token);
+      setSession((prev) => ({
+        authenticated: true,
+        provider: data.provider,
+        isDevelopmentMock: Boolean(data.isDevelopmentMock),
+        user: data.user,
+        permissions: Array.isArray(data.permissions) ? data.permissions : [],
+        expiresAt: data.expiresAt ?? null,
+        availableTestIdentities: prev?.availableTestIdentities,
+      }));
+    } catch (err) {
+      setAuthNotice(err instanceof Error ? err.message : 'Development sign-in failed.');
+    } finally {
+      setLoggingInId(null);
+    }
+  }
+
+  async function handleLogout() {
+    const token = authTokenRef.current;
+    try {
+      if (token) {
+        await fetch('/api/auth/logout', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+      }
+    } finally {
+      clearAuthenticatedSession('Signed out of the staging session.');
+      void loadSession();
+    }
+  }
+
+  async function handleRoleChange(userId: string, nextRole: UserRole) {
+    setUpdatingRoleUserId(userId);
+    setErrorMessage(null);
+    setStageSummary(null);
+    try {
+      const response = await apiFetch(`/api/admin/users/${encodeURIComponent(userId)}/role`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ role: nextRole }),
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.error || 'Failed to update user role.');
+      }
+      setAdminUsers((prev) => prev.map((u) => (u.id === userId ? data.user : u)));
+      setStageSummary(`Updated ${data.user.displayName} role to ${data.user.role}.`);
+      await loadSession();
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Failed to update user role.');
+    } finally {
+      setUpdatingRoleUserId(null);
+    }
+  }
 
   const activeTopic = useMemo(
     () => state?.queue.find((q) => q.id === selectedContentId) ?? state?.queue[0] ?? null,
@@ -274,12 +522,16 @@ export default function App() {
 
   async function handleAddTopic(e: FormEvent) {
     e.preventDefault();
+    if (!canWriteResearch) {
+      setErrorMessage('Forbidden: your current role does not allow queueing research topics.');
+      return;
+    }
     const trimmed = newTopic.trim();
     if (!trimmed) return;
     setAddingTopic(true);
     setErrorMessage(null);
     try {
-      const response = await fetch('/api/queue', {
+      const response = await apiFetch('/api/queue', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ topic: trimmed, profileId: selectedProfileId }),
@@ -300,6 +552,10 @@ export default function App() {
 
   async function runStage(stage: PipelineStage) {
     if (!selectedContentId) return;
+    if (!canRunResearch) {
+      setErrorMessage('Forbidden: your current role does not allow executing research pipelines.');
+      return;
+    }
     setRunningStage(stage);
     setErrorMessage(null);
     setStageSummary(null);
@@ -332,7 +588,7 @@ export default function App() {
             : { ...payload, reevaluateAll };
       }
 
-      const response = await fetch(endpoint, {
+      const response = await apiFetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -370,6 +626,10 @@ export default function App() {
 
   async function queueBackgroundJob(stage: PipelineStage) {
     if (!selectedContentId) return;
+    if (!canCreateJobs) {
+      setErrorMessage('Forbidden: your current role does not allow queueing background jobs.');
+      return;
+    }
     setQueuingStage(stage);
     setErrorMessage(null);
     setStageSummary(null);
@@ -398,7 +658,7 @@ export default function App() {
             : { ...payload, reevaluateAll };
       }
 
-      const response = await fetch('/api/jobs', {
+      const response = await apiFetch('/api/jobs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -426,36 +686,175 @@ export default function App() {
     }
   }
 
+  if (loadingSession && !session) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-stone-50 text-stone-700">
+        <Loader2 className="mr-2 h-5 w-5 animate-spin" />
+        <span className="text-sm font-medium">Checking staging authentication session...</span>
+      </div>
+    );
+  }
+
+  if (!session?.authenticated || !session.user) {
+    const identities = session?.availableTestIdentities ?? [];
+    return (
+      <div className="min-h-screen bg-stone-50 px-6 py-12 text-stone-900">
+        <div className="mx-auto max-w-2xl space-y-6">
+          <div className="rounded-lg border border-stone-200 bg-white p-6 shadow-sm">
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <h1 className="text-2xl font-semibold tracking-tight text-stone-900">
+                  Behind Our Behaviour
+                </h1>
+                <p className="mt-1 text-sm text-stone-600">
+                  Staging Research Workspace — Sign in required to access research data and pipelines.
+                </p>
+              </div>
+              <span className="inline-flex shrink-0 items-center gap-1 rounded border border-amber-300 bg-amber-50 px-2.5 py-1 text-xs font-semibold text-amber-900">
+                <AlertTriangle className="h-3.5 w-3.5" />
+                Dev / Test Only
+              </span>
+            </div>
+
+            <div className="mt-4 rounded-md border border-amber-200 bg-amber-50/70 px-4 py-3 text-xs leading-relaxed text-amber-950">
+              <strong>Development-Only Test Authentication (Not for Production):</strong> This
+              staging environment uses an isolated in-memory mock provider with ephemeral signed
+              session tokens held only in browser memory. Select a test role below to verify RBAC
+              behaviour.
+            </div>
+
+            {authNotice && (
+              <div className="mt-4 rounded-md border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-800">
+                {authNotice}
+              </div>
+            )}
+
+            <div className="mt-6 space-y-3">
+              <h2 className="text-xs font-semibold tracking-wide text-stone-500 uppercase">
+                Select Development Test Identity
+              </h2>
+              {identities.length === 0 ? (
+                <div className="rounded-md border border-stone-200 bg-stone-50 p-4 text-xs text-stone-600">
+                  No development test identities are exposed by this provider.
+                </div>
+              ) : (
+                <div className="grid gap-3">
+                  {identities.map((identity) => (
+                    <div
+                      key={identity.id}
+                      className="flex flex-col justify-between gap-3 rounded-lg border border-stone-200 bg-stone-50/70 p-4 sm:flex-row sm:items-center"
+                    >
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-2">
+                          <span className="text-sm font-semibold text-stone-900">
+                            {identity.displayName}
+                          </span>
+                          <RoleBadge role={identity.role} />
+                        </div>
+                        <p className="font-mono text-[11px] text-stone-500">{identity.email}</p>
+                        <p className="text-xs text-stone-600">{identity.description}</p>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => void handleDevLogin(identity.id)}
+                        disabled={loggingInId !== null}
+                        className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-md bg-stone-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-stone-800 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {loggingInId === identity.id ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <LogIn className="h-3.5 w-3.5" />
+                        )}
+                        Sign In as {identity.role}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const currentUser = session.user;
+
   return (
     <div className="min-h-screen bg-stone-50 text-stone-900">
       <header className="border-b border-stone-200 bg-white">
-        <div className="mx-auto flex max-w-6xl flex-col gap-4 px-6 py-6 md:flex-row md:items-center md:justify-between">
-          <div>
-            <h1 className="text-2xl font-semibold tracking-tight text-stone-900">
-              Behind Our Behaviour
-            </h1>
-            <p className="mt-1 text-sm text-stone-600">
-              Automated psychology and human behaviour academic research pipeline
-            </p>
+        <div className="mx-auto flex max-w-6xl flex-col gap-4 px-6 py-5">
+          <div className="flex flex-col gap-3 border-b border-stone-100 pb-4 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <h1 className="text-2xl font-semibold tracking-tight text-stone-900">
+                Behind Our Behaviour
+              </h1>
+              <p className="mt-0.5 text-sm text-stone-600">
+                Automated psychology and human behaviour academic research pipeline
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="flex items-center gap-2 rounded-md border border-stone-200 bg-stone-50 px-3 py-1.5 text-xs">
+                <UserCheck className="h-3.5 w-3.5 text-stone-600" />
+                <div className="leading-tight">
+                  <div className="font-semibold text-stone-900">{currentUser.displayName}</div>
+                  <div className="font-mono text-[10px] text-stone-500">{currentUser.email}</div>
+                </div>
+                <RoleBadge role={currentUser.role} />
+                {session.isDevelopmentMock && (
+                  <span className="rounded border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-900">
+                    Dev Mock
+                  </span>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                className="inline-flex items-center gap-1.5 rounded-md border border-stone-300 bg-white px-3 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-100"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                Sign Out
+              </button>
+            </div>
           </div>
 
-          <form onSubmit={handleAddTopic} className="flex w-full max-w-md items-center gap-2">
-            <input
-              type="text"
-              value={newTopic}
-              onChange={(e) => setNewTopic(e.target.value)}
-              placeholder="Queue new research topic..."
-              className="w-full rounded-md border border-stone-300 bg-white px-3 py-2 text-sm text-stone-900 placeholder:text-stone-400 focus:border-stone-700 focus:outline-none"
-            />
-            <button
-              type="submit"
-              disabled={addingTopic || !newTopic.trim()}
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-stone-900 px-3.5 py-2 text-sm font-medium text-white hover:bg-stone-800 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {addingTopic ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
-              Queue Topic
-            </button>
-          </form>
+          <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+            {isViewerOnly ? (
+              <div className="inline-flex items-center gap-2 rounded-md border border-stone-200 bg-stone-100 px-3 py-2 text-xs text-stone-700">
+                <Lock className="h-3.5 w-3.5 text-stone-600" />
+                <span>
+                  <strong>Read-Only Viewer Mode:</strong> Topic creation, synchronous pipeline runs,
+                  and job queueing are disabled for the VIEWER role.
+                </span>
+              </div>
+            ) : (
+              <form onSubmit={handleAddTopic} className="flex w-full max-w-md items-center gap-2">
+                <input
+                  type="text"
+                  value={newTopic}
+                  onChange={(e) => setNewTopic(e.target.value)}
+                  placeholder="Queue new research topic..."
+                  disabled={!canWriteResearch}
+                  className="w-full rounded-md border border-stone-300 bg-white px-3 py-2 text-sm text-stone-900 placeholder:text-stone-400 focus:border-stone-700 focus:outline-none disabled:bg-stone-100"
+                />
+                <button
+                  type="submit"
+                  disabled={!canWriteResearch || addingTopic || !newTopic.trim()}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-stone-900 px-3.5 py-2 text-sm font-medium text-white hover:bg-stone-800 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {addingTopic ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Plus className="h-4 w-4" />
+                  )}
+                  Queue Topic
+                </button>
+              </form>
+            )}
+          </div>
         </div>
       </header>
 
@@ -517,7 +916,8 @@ export default function App() {
                     id="profile-select"
                     value={selectedProfileId}
                     onChange={(e) => handleProfileChange(e.target.value)}
-                    className="mt-1.5 w-full rounded-md border border-stone-300 bg-white px-3 py-2 text-sm font-medium text-stone-900 focus:border-stone-700 focus:outline-none"
+                    disabled={isViewerOnly}
+                    className="mt-1.5 w-full rounded-md border border-stone-300 bg-white px-3 py-2 text-sm font-medium text-stone-900 focus:border-stone-700 focus:outline-none disabled:bg-stone-100"
                   >
                     {(state?.topicProfiles ?? []).map((profile) => (
                       <option key={profile.id} value={profile.id}>
@@ -555,7 +955,8 @@ export default function App() {
             icon={<BookOpen className="h-4 w-4" />}
             running={runningStage === 'collect'}
             queuing={queuingStage === 'collect'}
-            disabled={runningStage !== null || loadingState}
+            runDisabled={!canRunResearch || runningStage !== null || loadingState}
+            queueDisabled={!canCreateJobs || queuingStage === 'collect' || loadingState}
             actionLabel="Run Collector"
             onRun={() => void runStage('collect')}
             onQueueJob={() => void queueBackgroundJob('collect')}
@@ -568,7 +969,8 @@ export default function App() {
                 rows={3}
                 value={searchPhrasesInput}
                 onChange={(e) => setSearchPhrasesInput(e.target.value)}
-                className="w-full rounded border border-stone-300 px-2 py-1.5 text-xs text-stone-800 focus:border-stone-600 focus:outline-none"
+                disabled={!canRunResearch && !canCreateJobs}
+                className="w-full rounded border border-stone-300 px-2 py-1.5 text-xs text-stone-800 focus:border-stone-600 focus:outline-none disabled:bg-stone-100"
               />
               <div className="flex items-center justify-between text-xs text-stone-600">
                 <span>Results / phrase:</span>
@@ -577,8 +979,9 @@ export default function App() {
                   min={1}
                   max={25}
                   value={resultsPerSearch}
+                  disabled={!canRunResearch && !canCreateJobs}
                   onChange={(e) => setResultsPerSearch(Number(e.target.value) || 5)}
-                  className="w-16 rounded border border-stone-300 px-2 py-1 text-right text-xs"
+                  className="w-16 rounded border border-stone-300 px-2 py-1 text-right text-xs disabled:bg-stone-100"
                 />
               </div>
             </div>
@@ -591,7 +994,8 @@ export default function App() {
             icon={<Sparkles className="h-4 w-4" />}
             running={runningStage === 'enrich'}
             queuing={queuingStage === 'enrich'}
-            disabled={runningStage !== null || loadingState}
+            runDisabled={!canRunResearch || runningStage !== null || loadingState}
+            queueDisabled={!canCreateJobs || queuingStage === 'enrich' || loadingState}
             actionLabel="Run Enricher"
             onRun={() => void runStage('enrich')}
             onQueueJob={() => void queueBackgroundJob('enrich')}
@@ -604,7 +1008,8 @@ export default function App() {
             icon={<FileSearch className="h-4 w-4" />}
             running={runningStage === 'recover'}
             queuing={queuingStage === 'recover'}
-            disabled={runningStage !== null || loadingState}
+            runDisabled={!canRunResearch || runningStage !== null || loadingState}
+            queueDisabled={!canCreateJobs || queuingStage === 'recover' || loadingState}
             actionLabel="Recover Abstracts"
             onRun={() => void runStage('recover')}
             onQueueJob={() => void queueBackgroundJob('recover')}
@@ -617,7 +1022,8 @@ export default function App() {
             icon={<ClipboardCheck className="h-4 w-4" />}
             running={runningStage === 'evaluate'}
             queuing={queuingStage === 'evaluate'}
-            disabled={runningStage !== null || loadingState}
+            runDisabled={!canRunResearch || runningStage !== null || loadingState}
+            queueDisabled={!canCreateJobs || queuingStage === 'evaluate' || loadingState}
             actionLabel="Evaluate Papers"
             onRun={() => void runStage('evaluate')}
             onQueueJob={() => void queueBackgroundJob('evaluate')}
@@ -626,6 +1032,7 @@ export default function App() {
               <input
                 type="checkbox"
                 checked={reevaluateAll}
+                disabled={!canRunResearch && !canCreateJobs}
                 onChange={(e) => setReevaluateAll(e.target.checked)}
                 className="rounded border-stone-300"
               />
@@ -633,6 +1040,112 @@ export default function App() {
             </label>
           </PipelineCard>
         </section>
+
+        {/* Admin Foundation Panel (ADMIN role only) */}
+        {currentUser.role === 'ADMIN' && (
+          <section className="rounded-lg border border-stone-200 bg-white">
+            <div className="flex flex-col gap-2 border-b border-stone-200 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="h-4 w-4 text-stone-700" />
+                <h2 className="text-sm font-semibold text-stone-900">
+                  Administration Foundation
+                </h2>
+                <span className="rounded border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-900">
+                  In-Memory Staging Registry
+                </span>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => void loadAdminUsers()}
+                disabled={loadingAdmin}
+                className="inline-flex items-center gap-1 rounded border border-stone-300 px-2.5 py-1 text-xs font-medium text-stone-700 hover:bg-stone-100 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3 w-3 ${loadingAdmin ? 'animate-spin' : ''}`} />
+                Refresh Users
+              </button>
+            </div>
+
+            <div className="p-4 space-y-4">
+              {adminUsers.length === 0 ? (
+                <div className="flex items-center gap-2 text-xs text-stone-500">
+                  <Users className="h-4 w-4" />
+                  <span>{loadingAdmin ? 'Loading users...' : 'No test users available.'}</span>
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-stone-200 text-stone-500 uppercase">
+                        <th className="py-2 pr-4 font-semibold">Identity</th>
+                        <th className="py-2 pr-4 font-semibold">Email</th>
+                        <th className="py-2 pr-4 font-semibold">Assigned Role</th>
+                        <th className="py-2 font-semibold">Update Role</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-stone-100">
+                      {adminUsers.map((user) => {
+                        const isSelf = user.id === currentUser.id;
+                        return (
+                          <tr key={user.id}>
+                            <td className="py-2.5 pr-4 font-medium text-stone-900">
+                              {user.displayName}
+                              {isSelf && (
+                                <span className="ml-2 text-[10px] text-stone-500">(You)</span>
+                              )}
+                            </td>
+                            <td className="py-2.5 pr-4 font-mono text-[11px] text-stone-600">
+                              {user.email}
+                            </td>
+                            <td className="py-2.5 pr-4">
+                              <RoleBadge role={user.role} />
+                            </td>
+                            <td className="py-2.5">
+                              <select
+                                aria-label={`Role for ${user.displayName}`}
+                                value={user.role}
+                                disabled={!canManageAdmin || isSelf || updatingRoleUserId === user.id}
+                                onChange={(e) =>
+                                  void handleRoleChange(user.id, e.target.value as UserRole)
+                                }
+                                className="rounded border border-stone-300 bg-white px-2 py-1 text-xs font-medium text-stone-800 disabled:cursor-not-allowed disabled:bg-stone-100"
+                              >
+                                <option value="ADMIN">ADMIN</option>
+                                <option value="RESEARCHER">RESEARCHER</option>
+                                <option value="VIEWER">VIEWER</option>
+                              </select>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {rolePermissions && (
+                <div className="grid gap-3 border-t border-stone-100 pt-3 sm:grid-cols-3">
+                  {(['ADMIN', 'RESEARCHER', 'VIEWER'] as const).map((role) => (
+                    <div
+                      key={role}
+                      className="rounded-md border border-stone-200 bg-stone-50 p-2.5 text-[11px]"
+                    >
+                      <div className="mb-1.5 flex items-center justify-between">
+                        <RoleBadge role={role} />
+                        <span className="text-stone-500">
+                          {rolePermissions[role]?.length ?? 0} permissions
+                        </span>
+                      </div>
+                      <div className="font-mono text-[10px] text-stone-600">
+                        {(rolePermissions[role] ?? []).join(', ')}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </section>
+        )}
 
         {/* Background Jobs Monitor */}
         <section className="rounded-lg border border-stone-200 bg-white">
@@ -666,7 +1179,9 @@ export default function App() {
 
           {jobs.length === 0 ? (
             <div className="px-4 py-6 text-center text-xs text-stone-500">
-              No background jobs queued yet. Use &ldquo;Queue Async Job&rdquo; on any pipeline stage above.
+              {canCreateJobs
+                ? 'No background jobs queued yet. Use “Queue Async Job” on any pipeline stage above.'
+                : 'No background jobs recorded yet.'}
             </div>
           ) : (
             <ul className="divide-y divide-stone-200">
@@ -689,6 +1204,11 @@ export default function App() {
                       {job.evaluatorVersion && (
                         <span className="rounded bg-stone-100 px-1.5 py-0.5 font-mono text-[10px] text-stone-600">
                           {job.evaluatorVersion}
+                        </span>
+                      )}
+                      {job.createdBy && (
+                        <span className="rounded bg-stone-100 px-1.5 py-0.5 font-mono text-[10px] text-stone-600">
+                          by {job.createdBy.userId} ({job.createdBy.role})
                         </span>
                       )}
                       <JobStatusBadge status={job.status} />
@@ -917,6 +1437,19 @@ export default function App() {
   );
 }
 
+function RoleBadge({ role }: { role: UserRole }) {
+  const styles: Record<UserRole, string> = {
+    ADMIN: 'bg-stone-900 text-white',
+    RESEARCHER: 'bg-blue-100 text-blue-900',
+    VIEWER: 'bg-stone-200 text-stone-800',
+  };
+  return (
+    <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold tracking-wide ${styles[role]}`}>
+      {role}
+    </span>
+  );
+}
+
 function MetricBox({
   label,
   value,
@@ -948,7 +1481,8 @@ function PipelineCard({
   icon,
   running,
   queuing,
-  disabled,
+  runDisabled,
+  queueDisabled,
   actionLabel,
   onRun,
   onQueueJob,
@@ -960,7 +1494,8 @@ function PipelineCard({
   icon: React.ReactNode;
   running: boolean;
   queuing: boolean;
-  disabled: boolean;
+  runDisabled: boolean;
+  queueDisabled: boolean;
   actionLabel: string;
   onRun: () => void;
   onQueueJob: () => void;
@@ -985,7 +1520,7 @@ function PipelineCard({
         <button
           type="button"
           onClick={onRun}
-          disabled={disabled}
+          disabled={runDisabled}
           className="inline-flex w-full items-center justify-center gap-2 rounded-md bg-stone-900 px-3 py-2 text-xs font-medium text-white hover:bg-stone-800 disabled:cursor-not-allowed disabled:opacity-50"
         >
           {running ? (
@@ -1004,7 +1539,7 @@ function PipelineCard({
         <button
           type="button"
           onClick={onQueueJob}
-          disabled={queuing}
+          disabled={queueDisabled}
           className="inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-stone-300 bg-white px-3 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-50 disabled:cursor-not-allowed disabled:opacity-50"
         >
           {queuing ? (

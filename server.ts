@@ -34,13 +34,117 @@ import {
   parseJobStatusFilter,
 } from './src/server/jobs.js';
 
+import {
+  AuthInputError,
+  AuthProvider,
+  MockTestAuthProvider,
+  ROLE_PERMISSIONS,
+  UserRole,
+  VALID_ROLES,
+  createAuthMiddleware,
+  extractBearerToken,
+  getPermissionsForRole,
+} from './src/server/auth.js';
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-export function createApp(options?: { config?: ServerConfig; registerFallbacks?: boolean }) {
+export function createApp(options?: {
+  config?: ServerConfig;
+  registerFallbacks?: boolean;
+  authProvider?: AuthProvider;
+}) {
   const config = options?.config ?? assertSafeEnvironmentConfig();
+  const authProvider = options?.authProvider ?? new MockTestAuthProvider();
+  const { authenticate, requireAuth, requirePermission } = createAuthMiddleware(authProvider);
+
   const app = express();
   app.use(express.json());
+
+  app.get('/api/auth/session', async (req, res) => {
+    const availableTestIdentities =
+      authProvider.isDevelopmentMock && authProvider.listPublicTestIdentities
+        ? authProvider.listPublicTestIdentities()
+        : undefined;
+
+    const rawToken = extractBearerToken(req);
+    if (!rawToken) {
+      return res.json({
+        authenticated: false,
+        provider: authProvider.name,
+        isDevelopmentMock: authProvider.isDevelopmentMock,
+        user: null,
+        permissions: [],
+        availableTestIdentities,
+      });
+    }
+
+    const result = await authenticate(req);
+    if (!result.authenticated || !result.user) {
+      return res.status(401).json({
+        error: result.errorMessage || 'Invalid or expired authentication token.',
+        code: result.errorCode || 'INVALID_TOKEN',
+      });
+    }
+
+    return res.json({
+      authenticated: true,
+      provider: authProvider.name,
+      isDevelopmentMock: authProvider.isDevelopmentMock,
+      user: result.user,
+      permissions: getPermissionsForRole(result.user.role),
+      expiresAt: result.expiresAt ?? null,
+      availableTestIdentities,
+    });
+  });
+
+  app.post('/api/auth/login', async (req, res) => {
+    try {
+      if (!authProvider.isDevelopmentMock || !authProvider.issueTestToken) {
+        return res.status(404).json({
+          error: 'Development test login is unavailable for this authentication provider.',
+        });
+      }
+
+      // Never allow role escalation or user-supplied role overrides
+      if (req.body && typeof req.body === 'object' && 'role' in req.body) {
+        return res.status(400).json({
+          error: 'Role overrides are not permitted; roles are assigned server-side.',
+        });
+      }
+
+      const identityId =
+        typeof req.body?.identityId === 'string' ? req.body.identityId.trim() : '';
+      if (!identityId) {
+        return res.status(400).json({ error: 'identityId is required.' });
+      }
+
+      const issued = await authProvider.issueTestToken(identityId);
+      return res.json({
+        authenticated: true,
+        provider: authProvider.name,
+        isDevelopmentMock: authProvider.isDevelopmentMock,
+        token: issued.token,
+        user: issued.user,
+        permissions: getPermissionsForRole(issued.user.role),
+        expiresAt: issued.expiresAt,
+      });
+    } catch (error) {
+      if (error instanceof AuthInputError) {
+        return res.status(error.statusCode).json({ error: error.message });
+      }
+      const msg = error instanceof Error ? error.message : 'Login failed';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/auth/logout', async (req, res) => {
+    const token = extractBearerToken(req);
+    if (token && authProvider.revokeToken) {
+      await authProvider.revokeToken(token);
+    }
+    return res.json({ ok: true, authenticated: false });
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -50,7 +154,7 @@ export function createApp(options?: { config?: ServerConfig; registerFallbacks?:
     });
   });
 
-  app.get('/api/state', async (req, res) => {
+  app.get('/api/state', requireAuth, requirePermission('research:read'), async (req, res) => {
     try {
       const queue = await store.listQueue();
       const requestedId =
@@ -95,7 +199,7 @@ export function createApp(options?: { config?: ServerConfig; registerFallbacks?:
     }
   });
 
-  app.post('/api/queue', async (req, res) => {
+  app.post('/api/queue', requireAuth, requirePermission('research:write'), async (req, res) => {
     try {
       const topic = typeof req.body?.topic === 'string' ? req.body.topic.trim() : '';
       if (!topic) {
@@ -119,80 +223,99 @@ export function createApp(options?: { config?: ServerConfig; registerFallbacks?:
     }
   });
 
-  app.post('/api/pipeline/collect', async (req, res) => {
-    try {
-      const contentId =
-        typeof req.body?.contentId === 'string' && req.body.contentId.trim()
-          ? req.body.contentId.trim()
+  app.post(
+    '/api/pipeline/collect',
+    requireAuth,
+    requirePermission('research:run'),
+    async (req, res) => {
+      try {
+        const contentId =
+          typeof req.body?.contentId === 'string' && req.body.contentId.trim()
+            ? req.body.contentId.trim()
+            : undefined;
+        const profileId =
+          req.body?.profileId !== undefined
+            ? req.body.profileId
+            : req.body?.topicId;
+        const customProfile = req.body?.customProfile;
+        const searchPhrases = Array.isArray(req.body?.searchPhrases)
+          ? req.body.searchPhrases
+              .map((s: unknown) => String(s).trim())
+              .filter(Boolean)
           : undefined;
-      const profileId =
-        req.body?.profileId !== undefined
-          ? req.body.profileId
-          : req.body?.topicId;
-      const customProfile = req.body?.customProfile;
-      const searchPhrases = Array.isArray(req.body?.searchPhrases)
-        ? req.body.searchPhrases
-            .map((s: unknown) => String(s).trim())
-            .filter(Boolean)
-        : undefined;
-      const resultsPerSearch =
-        typeof req.body?.resultsPerSearch === 'number' &&
-        req.body.resultsPerSearch >= 1 &&
-        req.body.resultsPerSearch <= 25
-          ? Math.floor(req.body.resultsPerSearch)
-          : undefined;
+        const resultsPerSearch =
+          typeof req.body?.resultsPerSearch === 'number' &&
+          req.body.resultsPerSearch >= 1 &&
+          req.body.resultsPerSearch <= 25
+            ? Math.floor(req.body.resultsPerSearch)
+            : undefined;
 
-      const result = await runCollectResearch({
-        contentId,
-        profileId,
-        customProfile,
-        searchPhrases,
-        resultsPerSearch,
-      });
+        const result = await runCollectResearch({
+          contentId,
+          profileId,
+          customProfile,
+          searchPhrases,
+          resultsPerSearch,
+        });
 
-      if (!result) {
-        return res.status(404).json({ error: 'No matching queued topic found.' });
+        if (!result) {
+          return res.status(404).json({ error: 'No matching queued topic found.' });
+        }
+
+        return res.json(result);
+      } catch (error) {
+        if (error instanceof TopicProfileError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Research collection failed';
+        return res.status(500).json({ error: msg });
       }
+    },
+  );
 
-      return res.json(result);
-    } catch (error) {
-      if (error instanceof TopicProfileError) {
-        return res.status(error.statusCode).json({ error: error.message });
+  app.post(
+    '/api/pipeline/enrich',
+    requireAuth,
+    requirePermission('research:run'),
+    async (req, res) => {
+      try {
+        const contentId =
+          typeof req.body?.contentId === 'string' && req.body.contentId.trim()
+            ? req.body.contentId.trim()
+            : DEFAULT_CONTENT_ID;
+        const result = await runEnrichResearch(contentId);
+        return res.json(result);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : 'Research enrichment failed';
+        return res.status(500).json({ error: msg });
       }
-      const msg = error instanceof Error ? error.message : 'Research collection failed';
-      return res.status(500).json({ error: msg });
-    }
-  });
+    },
+  );
 
-  app.post('/api/pipeline/enrich', async (req, res) => {
-    try {
-      const contentId =
-        typeof req.body?.contentId === 'string' && req.body.contentId.trim()
-          ? req.body.contentId.trim()
-          : DEFAULT_CONTENT_ID;
-      const result = await runEnrichResearch(contentId);
-      return res.json(result);
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : 'Research enrichment failed';
-      return res.status(500).json({ error: msg });
-    }
-  });
+  app.post(
+    '/api/pipeline/recover',
+    requireAuth,
+    requirePermission('research:run'),
+    async (req, res) => {
+      try {
+        const contentId =
+          typeof req.body?.contentId === 'string' && req.body.contentId.trim()
+            ? req.body.contentId.trim()
+            : DEFAULT_CONTENT_ID;
+        const result = await runRecoverAbstracts(contentId);
+        return res.json(result);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : 'Abstract recovery failed';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
 
-  app.post('/api/pipeline/recover', async (req, res) => {
-    try {
-      const contentId =
-        typeof req.body?.contentId === 'string' && req.body.contentId.trim()
-          ? req.body.contentId.trim()
-          : DEFAULT_CONTENT_ID;
-      const result = await runRecoverAbstracts(contentId);
-      return res.json(result);
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : 'Abstract recovery failed';
-      return res.status(500).json({ error: msg });
-    }
-  });
-
-  app.post('/api/pipeline/evaluate', async (req, res) => {
+  app.post(
+    '/api/pipeline/evaluate',
+    requireAuth,
+    requirePermission('research:run'),
+    async (req, res) => {
     try {
       const contentId =
         typeof req.body?.contentId === 'string' && req.body.contentId.trim()
@@ -223,9 +346,12 @@ export function createApp(options?: { config?: ServerConfig; registerFallbacks?:
     }
   });
 
-  app.post('/api/jobs', (req, res) => {
+  app.post('/api/jobs', requireAuth, requirePermission('jobs:create'), (req, res) => {
     try {
-      const job = enqueueBackgroundJob(req.body);
+      const actor = req.auth
+        ? { userId: req.auth.user.id, role: req.auth.user.role }
+        : null;
+      const job = enqueueBackgroundJob(req.body, actor);
       return res.status(202).json(job);
     } catch (error) {
       if (error instanceof JobConflictError) {
@@ -244,7 +370,7 @@ export function createApp(options?: { config?: ServerConfig; registerFallbacks?:
     }
   });
 
-  app.get('/api/jobs', (req, res) => {
+  app.get('/api/jobs', requireAuth, requirePermission('jobs:read'), (req, res) => {
     try {
       let limit = 20;
       if (req.query.limit !== undefined) {
@@ -284,13 +410,68 @@ export function createApp(options?: { config?: ServerConfig; registerFallbacks?:
     }
   });
 
-  app.get('/api/jobs/:jobId', (req, res) => {
+  app.get('/api/jobs/:jobId', requireAuth, requirePermission('jobs:read'), (req, res) => {
     const job = getBackgroundJob(req.params.jobId);
     if (!job) {
       return res.status(404).json({ error: 'Job not found.' });
     }
     return res.json(job);
   });
+
+  app.get('/api/admin/users', requireAuth, requirePermission('admin:read'), async (_req, res) => {
+    try {
+      const users = authProvider.listUsers ? await authProvider.listUsers() : [];
+      return res.json({
+        provider: authProvider.name,
+        isDevelopmentMock: authProvider.isDevelopmentMock,
+        rolePermissions: ROLE_PERMISSIONS,
+        users,
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Failed to load users';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  app.patch(
+    '/api/admin/users/:userId/role',
+    requireAuth,
+    requirePermission('admin:users:manage'),
+    async (req, res) => {
+      try {
+        if (!authProvider.updateUserRole) {
+          return res.status(501).json({ error: 'Role updates are not supported by this provider.' });
+        }
+
+        const targetUserId = typeof req.params.userId === 'string' ? req.params.userId.trim() : '';
+        const nextRole = typeof req.body?.role === 'string' ? req.body.role.trim().toUpperCase() : '';
+        if (!VALID_ROLES.has(nextRole as UserRole)) {
+          return res.status(400).json({
+            error: 'Invalid role. Expected one of: ADMIN, RESEARCHER, VIEWER.',
+          });
+        }
+
+        if (req.auth?.user.id === targetUserId && nextRole !== 'ADMIN') {
+          return res.status(400).json({
+            error: 'Administrators cannot demote their own active ADMIN role.',
+          });
+        }
+
+        const updated = await authProvider.updateUserRole(targetUserId, nextRole as UserRole);
+        if (!updated) {
+          return res.status(404).json({ error: 'User not found.' });
+        }
+
+        return res.json({
+          user: updated,
+          permissions: getPermissionsForRole(updated.role),
+        });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : 'Failed to update user role';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
 
   if (options?.registerFallbacks !== false) {
     app.use('/api', (_req, res) => {
