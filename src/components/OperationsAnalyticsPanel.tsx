@@ -80,9 +80,15 @@ interface ProviderEntry {
   id: string;
   stage: string;
   name: string;
-  mode: 'operational_local' | 'mock_adapter' | 'awaiting_credentials';
+  mode:
+    | 'operational_local'
+    | 'configured_unverified'
+    | 'mock_adapter'
+    | 'unimplemented'
+    | 'awaiting_credentials';
   credentialsConfigured: boolean;
   clientImplemented?: boolean;
+  liveVerified?: boolean;
   missingEnvVars: string[];
   description: string;
 }
@@ -839,9 +845,13 @@ export function OperationsAnalyticsPanel({
                         className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
                           p.mode === 'operational_local'
                             ? 'bg-emerald-100 text-emerald-900'
-                            : p.mode === 'mock_adapter'
-                              ? 'bg-amber-100 text-amber-900'
-                              : 'bg-stone-200 text-stone-800'
+                            : p.mode === 'configured_unverified'
+                              ? 'bg-blue-100 text-blue-900'
+                              : p.mode === 'mock_adapter'
+                                ? 'bg-amber-100 text-amber-900'
+                                : p.mode === 'unimplemented'
+                                  ? 'bg-rose-100 text-rose-900'
+                                  : 'bg-stone-200 text-stone-800'
                         }`}
                       >
                         {p.mode.replace(/_/g, ' ')}
@@ -850,8 +860,13 @@ export function OperationsAnalyticsPanel({
                     <td className="py-2 text-[11px] text-stone-600">
                       {p.description}
                       {p.clientImplemented === false && (
-                        <span className="ml-1 inline-block rounded bg-stone-100 px-1 py-0.5 font-mono text-[10px] text-stone-700">
+                        <span className="ml-1 inline-block rounded bg-rose-50 px-1 py-0.5 font-mono text-[10px] text-rose-800 border border-rose-200">
                           client unwired
+                        </span>
+                      )}
+                      {p.mode === 'configured_unverified' && (
+                        <span className="ml-1 inline-block rounded bg-blue-50 px-1 py-0.5 font-mono text-[10px] text-blue-800 border border-blue-200">
+                          not live-verified
                         </span>
                       )}
                       {p.missingEnvVars.length > 0 && (

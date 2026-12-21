@@ -25,6 +25,49 @@ type BgmPreset = 'suspense-drone' | 'mystery-pulse' | 'warm-drama' | 'calm-doc' 
 type WatermarkPosition = 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
 type PublishingPlatform = 'youtube' | 'tiktok' | 'instagram' | 'facebook' | 'x';
 type StudioTab = 'script' | 'audio' | 'visuals' | 'render' | 'qc' | 'publishing';
+type StoryPacing = 'slow-burn' | 'balanced' | 'fast-hook';
+type StorytellingStyle =
+  | 'faceless-thriller'
+  | 'intimate-drama'
+  | 'investigative-doc'
+  | 'campfire-suspense'
+  | 'twist-noir';
+type ProductionStageState = 'draft_script' | 'storyboard_preview' | 'completed_narrated_video';
+type ApprovalScope = 'storyboard_preview' | 'completed_production';
+
+interface StoryConceptCard {
+  id: string;
+  title: string;
+  hook: string;
+  logline: string;
+  genre: string;
+  tone: string;
+  emotional_core: string;
+  central_conflict: string;
+  twist_direction: string;
+  ending_payoff: string;
+  follow_up_opportunity: string;
+  suggested_duration_seconds: number;
+  classification: 'fictional' | 'documented_real' | 'inspired_by_real_events';
+  provider_id: string;
+  provider_name: string;
+  is_ai_generated: boolean;
+  generation_note: string;
+}
+
+interface VisualAssetLibraryItem {
+  id: string;
+  story_id: string;
+  production_id: string | null;
+  scene_number: number | null;
+  title: string;
+  mood: string;
+  aspect_ratio: AspectRatio;
+  mime_type: 'image/svg+xml' | 'image/png';
+  asset_source: 'ai_generated' | 'local_illustration' | 'placeholder_card';
+  is_ai_generated: boolean;
+  character_appearance_snapshot: string;
+}
 
 interface StoryOption {
   id: string;
@@ -71,6 +114,7 @@ interface ProductionPackage {
   story_content_revision: number;
   aspect_ratio: AspectRatio;
   target_duration_seconds: number;
+  production_stage_state?: ProductionStageState;
   disclosure_label: string;
   disclosure_text: string;
   script: {
@@ -81,15 +125,27 @@ interface ProductionPackage {
     twist_or_revelation: string;
     ending_payoff: string;
     cliffhanger_or_cta: string;
+    follow_up_opportunity?: string;
+    emotional_progression?: string[];
     scenes: ScriptScene[];
     word_count: number;
     estimated_duration_seconds: number;
     provider: string;
+    provider_name?: string;
+    is_ai_generated?: boolean;
+    fallback_used?: boolean;
+    generation_note?: string;
     updated_at: string;
   };
   audio: {
     revision: number;
     narrator_voice: string;
+    voice_settings?: {
+      voiceId: string;
+      gender: 'male' | 'female' | 'neutral';
+      style: string;
+      speed: number;
+    };
     bgm_preset: BgmPreset;
     bgm_volume: number;
     ducking_level: number;
@@ -108,6 +164,13 @@ interface ProductionPackage {
     ambient_wav_ready: boolean;
     ambient_wav_bytes: number;
     ambient_error: string | null;
+    narration_status?: 'unavailable' | 'ready' | 'error';
+    narration_audio_ready?: boolean;
+    narration_audio_bytes?: number;
+    narration_duration_seconds?: number;
+    narration_provider_id?: string | null;
+    narration_error?: string | null;
+    is_actual_narration?: boolean;
     voiceover_status: string;
     is_simulated_voice: boolean;
     provider: string;
@@ -130,6 +193,10 @@ interface ProductionPackage {
       accent_color: string;
       bg_start: string;
       bg_end: string;
+      asset_id?: string;
+      asset_source?: 'ai_generated' | 'local_illustration' | 'placeholder_card';
+      mime_type?: 'image/svg+xml' | 'image/png';
+      character_appearance_snapshot?: string;
       svg_ready: boolean;
       asset_kind: string;
       is_ai_generated: boolean;
@@ -147,10 +214,13 @@ interface ProductionPackage {
     mp4_artifact_ready: boolean;
     mp4_size_bytes: number;
     mp4_duration_seconds: number;
-    render_kind: 'storyboard_preview_mp4' | 'package_only';
+    render_kind: 'storyboard_preview_mp4' | 'completed_narrated_mp4' | 'package_only';
     visual_assembly_mode: 'scene_svg_sequence' | 'placeholder_card' | 'none';
     scene_frames_assembled: number;
     subtitles_burned_in: boolean;
+    narration_mixed_in?: boolean;
+    verified_mp4?: boolean;
+    transition_style?: 'cut' | 'fade';
     is_ai_generated_video: boolean;
     resolution: string;
     fps: number;
@@ -185,8 +255,16 @@ interface ProductionPackage {
     warnings: string[];
     checked_at: string;
   } | null;
+  production_readiness?: {
+    is_production_ready: boolean;
+    readiness_status: 'production_ready' | 'preview_only' | 'blocked';
+    blockers: string[];
+    warnings: string[];
+    checked_at: string;
+  };
   approval: {
     status: 'pending' | 'approved' | 'rejected' | 'invalidated';
+    approval_scope?: ApprovalScope | null;
     approved_script_revision: number | null;
     approved_render_id: string | null;
     approved_by: { userId: string; role: string } | null;
@@ -265,6 +343,23 @@ const PLATFORMS: Array<{ id: PublishingPlatform; label: string; limit: string }>
   { id: 'x', label: 'X', limit: '280 chars' },
 ];
 
+const CREATIVE_GENRES = [
+  'mystery',
+  'suspense',
+  'psychological-thriller',
+  'human-drama',
+  'betrayal',
+  'ambition',
+  'jealousy',
+  'friendship',
+  'family-secrets',
+  'survival',
+  'emotional',
+  'documented-real-life',
+  'inspired-by-real-events',
+  'original-fiction',
+];
+
 export function ProductionStudioPanel({
   canWrite,
   canApprove,
@@ -290,6 +385,34 @@ export function ProductionStudioPanel({
   const [wmText, setWmText] = useState('Behind Our Behaviour');
   const [wmPos, setWmPos] = useState<WatermarkPosition>('bottom-right');
   const [wmOpacity, setWmOpacity] = useState(0.72);
+  const [renderTransition, setRenderTransition] = useState<'cut' | 'fade'>('fade');
+
+  // Creative Concept Lab state
+  const [conceptLabOpen, setConceptLabOpen] = useState(false);
+  const [conceptTopic, setConceptTopic] = useState('');
+  const [conceptGenre, setConceptGenre] = useState('mystery');
+  const [conceptTone, setConceptTone] = useState('tense');
+  const [conceptPacing, setConceptPacing] = useState<StoryPacing>('balanced');
+  const [conceptStyle, setConceptStyle] = useState<StorytellingStyle>('faceless-thriller');
+  const [conceptDuration, setConceptDuration] = useState(45);
+  const [concepts, setConcepts] = useState<StoryConceptCard[]>([]);
+  const [conceptMeta, setConceptMeta] = useState<{
+    providerName: string;
+    isAi: boolean;
+    fallbackUsed: boolean;
+    providerError: string | null;
+  } | null>(null);
+
+  // Voice narration settings (calm, deep male default)
+  const [voiceGender, setVoiceGender] = useState<'male' | 'female' | 'neutral'>('male');
+  const [voiceId, setVoiceId] = useState('onyx');
+  const [voiceSpeed, setVoiceSpeed] = useState(0.95);
+
+  // Reusable asset library state
+  const [libraryAssets, setLibraryAssets] = useState<VisualAssetLibraryItem[]>([]);
+  const [assetBlobUrls, setAssetBlobUrls] = useState<Record<string, string>>({});
+  const assetBlobUrlsRef = useRef<Record<string, string>>({});
+  const [assignChoiceByScene, setAssignChoiceByScene] = useState<Record<number, string>>({});
 
   const [approvalNotes, setApprovalNotes] = useState('');
   const [adapters, setAdapters] = useState<Record<PublishingPlatform, AdapterStatus> | null>(null);
@@ -304,9 +427,11 @@ export function ProductionStudioPanel({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [videoBlobUrl, setVideoBlobUrl] = useState<string | null>(null);
   const [audioBlobUrl, setAudioBlobUrl] = useState<string | null>(null);
+  const [narrationBlobUrl, setNarrationBlobUrl] = useState<string | null>(null);
   const [speakingPreview, setSpeakingPreview] = useState(false);
   const videoUrlRef = useRef<string | null>(null);
   const audioUrlRef = useRef<string | null>(null);
+  const narrationUrlRef = useRef<string | null>(null);
 
   const activeProduction = useMemo(
     () => productions.find((p) => p.id === selectedProdId) ?? productions[0] ?? null,
@@ -330,6 +455,8 @@ export function ProductionStudioPanel({
     return () => {
       if (videoUrlRef.current) URL.revokeObjectURL(videoUrlRef.current);
       if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
+      if (narrationUrlRef.current) URL.revokeObjectURL(narrationUrlRef.current);
+      Object.values(assetBlobUrlsRef.current).forEach((u) => URL.revokeObjectURL(u));
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         window.speechSynthesis.cancel();
       }
@@ -362,15 +489,17 @@ export function ProductionStudioPanel({
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [storiesRes, prodsRes, pubRes] = await Promise.all([
+      const [storiesRes, prodsRes, pubRes, assetsRes] = await Promise.all([
         apiFetch('/api/stories'),
         apiFetch('/api/productions'),
         apiFetch('/api/publishing'),
+        apiFetch('/api/assets'),
       ]);
-      const [storiesData, prodsData, pubData] = await Promise.all([
+      const [storiesData, prodsData, pubData, assetsData] = await Promise.all([
         storiesRes.json(),
         prodsRes.json(),
         pubRes.json(),
+        assetsRes.json(),
       ]);
 
       if (storiesRes.ok && Array.isArray(storiesData.stories)) {
@@ -394,6 +523,9 @@ export function ProductionStudioPanel({
         setAdapters(pubData.adapters ?? null);
         setPublishRecords(Array.isArray(pubData.records) ? pubData.records : []);
       }
+      if (assetsRes.ok && Array.isArray(assetsData.assets)) {
+        setLibraryAssets(assetsData.assets);
+      }
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Failed to load Production Studio data.');
     } finally {
@@ -410,12 +542,14 @@ export function ProductionStudioPanel({
   }, [activeProduction?.id, activeProduction?.script.revision, syncDraftFromProduction]);
 
   const loadMediaPreview = useCallback(
-    async (kind: 'video' | 'audio', prod: ProductionPackage | null) => {
+    async (kind: 'video' | 'audio' | 'narration', prod: ProductionPackage | null) => {
       if (!prod) return;
       const endpoint =
         kind === 'video'
           ? `/api/productions/${encodeURIComponent(prod.id)}/media/video.mp4`
-          : `/api/productions/${encodeURIComponent(prod.id)}/media/ambient.wav`;
+          : kind === 'narration'
+            ? `/api/productions/${encodeURIComponent(prod.id)}/media/narration.mp3`
+            : `/api/productions/${encodeURIComponent(prod.id)}/media/ambient.wav`;
       try {
         const res = await apiFetch(endpoint);
         if (!res.ok) return;
@@ -425,6 +559,10 @@ export function ProductionStudioPanel({
           revokeUrl(videoUrlRef, setVideoBlobUrl);
           videoUrlRef.current = url;
           setVideoBlobUrl(url);
+        } else if (kind === 'narration') {
+          revokeUrl(narrationUrlRef, setNarrationBlobUrl);
+          narrationUrlRef.current = url;
+          setNarrationBlobUrl(url);
         } else {
           revokeUrl(audioUrlRef, setAudioBlobUrl);
           audioUrlRef.current = url;
@@ -448,14 +586,55 @@ export function ProductionStudioPanel({
     } else {
       revokeUrl(audioUrlRef, setAudioBlobUrl);
     }
+    if (activeProduction?.audio?.narration_audio_ready) {
+      void loadMediaPreview('narration', activeProduction);
+    } else {
+      revokeUrl(narrationUrlRef, setNarrationBlobUrl);
+    }
   }, [
     activeProduction?.id,
     activeProduction?.render.id,
     activeProduction?.render.mp4_artifact_ready,
     activeProduction?.audio?.revision,
     activeProduction?.audio?.ambient_wav_ready,
+    activeProduction?.audio?.narration_audio_ready,
     loadMediaPreview,
   ]);
+
+  // Fetch authenticated image blobs for scene library assets (never raw inline SVG HTML)
+  useEffect(() => {
+    const frames = activeProduction?.visuals?.frames ?? [];
+    const missingIds = frames
+      .map((f) => f.asset_id)
+      .filter((id): id is string => Boolean(id) && !assetBlobUrlsRef.current[id!]);
+    if (missingIds.length === 0) return;
+
+    let cancelled = false;
+    void (async () => {
+      const additions: Record<string, string> = {};
+      await Promise.all(
+        missingIds.map(async (assetId) => {
+          try {
+            const res = await apiFetch(`/api/assets/${encodeURIComponent(assetId)}/file`);
+            if (!res.ok) return;
+            const blob = await res.blob();
+            if (!cancelled) {
+              additions[assetId] = URL.createObjectURL(blob);
+            }
+          } catch {
+            // Keep placeholder fallback
+          }
+        }),
+      );
+      if (!cancelled && Object.keys(additions).length > 0) {
+        assetBlobUrlsRef.current = { ...assetBlobUrlsRef.current, ...additions };
+        setAssetBlobUrls((prev) => ({ ...prev, ...additions }));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeProduction?.visuals?.revision, activeProduction?.id, apiFetch]);
 
   function replaceProduction(updated: ProductionPackage) {
     setProductions((prev) => {
@@ -497,6 +676,85 @@ export function ProductionStudioPanel({
     }
   }
 
+  async function handleGenerateConcepts(e: FormEvent) {
+    e.preventDefault();
+    if (!conceptTopic.trim()) return;
+    setBusyAction('concepts');
+    try {
+      const res = await apiFetch('/api/creative/concepts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          topic: conceptTopic.trim(),
+          genre: conceptGenre,
+          tone: conceptTone,
+          pacing: conceptPacing,
+          style: conceptStyle,
+          targetDurationSeconds: conceptDuration,
+          aspectRatio,
+          classification:
+            conceptGenre === 'documented-real-life'
+              ? 'documented_real'
+              : conceptGenre === 'inspired-by-real-events'
+                ? 'inspired_by_real_events'
+                : 'fictional',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Concept generation failed.');
+      setConcepts(Array.isArray(data.concepts) ? data.concepts : []);
+      setConceptMeta({
+        providerName: data.provider_name || 'Local Deterministic Story Engine',
+        isAi: Boolean(data.is_ai_generated),
+        fallbackUsed: Boolean(data.fallback_used),
+        providerError: data.provider_error ?? null,
+      });
+      onNotice(
+        `Generated ${data.concepts?.length ?? 0} story concept(s) via ${data.provider_name}.`,
+        data.fallback_used ? 'warning' : 'success',
+      );
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Failed to generate concepts.');
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleCreateStoryFromConcept(concept: StoryConceptCard) {
+    setBusyAction(`concept-create-${concept.id}`);
+    try {
+      const res = await apiFetch('/api/stories', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: concept.title,
+          description: concept.logline,
+          genre: concept.genre,
+          classification: concept.classification,
+          structureType: 'standalone',
+          targetDurationSeconds: concept.suggested_duration_seconds,
+          brief: {
+            premise: concept.logline,
+            opening_hook: concept.hook,
+            central_conflict: concept.central_conflict,
+            major_revelations_or_twists: concept.twist_direction,
+            ending_and_payoff: concept.ending_payoff,
+            unresolved_questions_or_cliffhangers: concept.follow_up_opportunity,
+          },
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to create story draft.');
+      setStories((prev) => [data, ...prev]);
+      setSelectedStoryId(data.id);
+      onNotice(`Created draft story "${data.title}". Review & approve it in Story Studio to unlock production.`);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Failed to create story from concept.');
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
   async function handleRunFullPipeline(mode: 'sync' | 'async' | 'script_only') {
     if (!selectedStoryId) {
       onError('Select a story first.');
@@ -517,6 +775,9 @@ export function ProductionStudioPanel({
               bgmPreset,
               watermarkText: wmText,
               watermarkPosition: wmPos,
+              tone: conceptTone,
+              pacing: conceptPacing,
+              style: conceptStyle,
             },
           }),
         });
@@ -540,14 +801,18 @@ export function ProductionStudioPanel({
           bgmPreset,
           watermarkText: wmText,
           watermarkPosition: wmPos,
+          tone: conceptTone,
+          pacing: conceptPacing,
+          style: conceptStyle,
         }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to run production stage.');
       replaceProduction(data);
+      void loadData();
       onNotice(
         mode === 'sync'
-          ? `Full pipeline complete (Script -> Audio -> Visuals -> MP4 Render -> QC). Stopped at Human Approval Gate.`
+          ? `Pipeline complete (Script → Audio → Visuals → Preview MP4 → QC). Stopped at Human Approval Gate.`
           : `Created script production package (${data.script.scenes.length} scenes).`,
         data.qc?.overall_status === 'fail' ? 'warning' : 'success',
       );
@@ -630,6 +895,101 @@ export function ProductionStudioPanel({
     window.speechSynthesis.speak(utter);
   }
 
+  async function handleSynthesizeNarration() {
+    if (!activeProduction) return;
+    setBusyAction('narration');
+    try {
+      const res = await apiFetch(`/api/productions/${encodeURIComponent(activeProduction.id)}/narration`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          voiceSettings: {
+            voiceId: voiceId.trim() || 'onyx',
+            gender: voiceGender,
+            style: 'calm-deep-narrator',
+            speed: voiceSpeed,
+          },
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Narration synthesis failed.');
+      replaceProduction(data);
+      onNotice(
+        data.audio?.narration_audio_ready
+          ? `Synthesized real narration audio (${data.audio.narration_duration_seconds}s) via ${data.audio.narration_provider_id}.`
+          : `Narration unavailable: ${data.audio?.narration_error || 'No TTS provider key configured.'}`,
+        data.audio?.narration_audio_ready ? 'success' : 'warning',
+      );
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Narration synthesis failed.');
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleAssignLibraryAsset(sceneNumber: number) {
+    if (!activeProduction) return;
+    const assetId = assignChoiceByScene[sceneNumber];
+    if (!assetId) {
+      onError('Pick a library asset first.');
+      return;
+    }
+    setBusyAction(`assign-${sceneNumber}`);
+    try {
+      const res = await apiFetch(`/api/productions/${encodeURIComponent(activeProduction.id)}/visuals/assign`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sceneNumber, assetId }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to assign asset.');
+      replaceProduction(data);
+      onNotice(`Assigned library asset to Scene ${sceneNumber} and re-ran QC.`);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Asset assignment failed.');
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleComposeFullVideo() {
+    if (!activeProduction) return;
+    setBusyAction('compose');
+    try {
+      const res = await apiFetch(`/api/productions/${encodeURIComponent(activeProduction.id)}/compose`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          aspectRatio,
+          transition: renderTransition,
+          watermarkEnabled: wmEnabled,
+          watermarkText: wmText,
+          watermarkPosition: wmPos,
+          watermarkOpacity: wmOpacity,
+          voiceSettings: {
+            voiceId: voiceId.trim() || 'onyx',
+            gender: voiceGender,
+            style: 'calm-deep-narrator',
+            speed: voiceSpeed,
+          },
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Full composition failed.');
+      replaceProduction(data);
+      onNotice(
+        data.production_stage_state === 'completed_narrated_video'
+          ? `Composed completed narrated video (${data.render.mp4_duration_seconds}s) and ran QC.`
+          : `Composed storyboard preview MP4 (no real narration audio available yet).`,
+        data.production_stage_state === 'completed_narrated_video' ? 'success' : 'warning',
+      );
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Full composition failed.');
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
   async function handleGenerateVisuals() {
     if (!activeProduction) return;
     setBusyAction('visuals');
@@ -642,7 +1002,8 @@ export function ProductionStudioPanel({
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Storyboard generation failed.');
       replaceProduction(data);
-      onNotice(`Generated ${data.visuals.frames.length} downloadable SVG storyboard frames (${aspectRatio}).`);
+      void loadData();
+      onNotice(`Generated ${data.visuals.frames.length} layered scene illustrations (${aspectRatio}) and saved them to the Asset Library.`);
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Storyboard generation failed.');
     } finally {
@@ -659,6 +1020,7 @@ export function ProductionStudioPanel({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           aspectRatio,
+          transition: renderTransition,
           watermarkEnabled: wmEnabled,
           watermarkText: wmText,
           watermarkPosition: wmPos,
@@ -702,20 +1064,28 @@ export function ProductionStudioPanel({
     }
   }
 
-  async function handleReviewApproval(status: 'approved' | 'rejected' | 'pending') {
+  async function handleReviewApproval(
+    status: 'approved' | 'rejected' | 'pending',
+    scope: ApprovalScope = 'storyboard_preview',
+  ) {
     if (!activeProduction) return;
-    setBusyAction(`approval-${status}`);
+    setBusyAction(`approval-${status}-${scope}`);
     try {
       const res = await apiFetch(`/api/productions/${encodeURIComponent(activeProduction.id)}/approval`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status, notes: approvalNotes }),
+        body: JSON.stringify({ status, scope, notes: approvalNotes }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Approval update failed.');
       replaceProduction(data);
       setApprovalNotes('');
-      onNotice(`Production status updated to "${status}".`, status === 'rejected' ? 'warning' : 'success');
+      onNotice(
+        status === 'approved'
+          ? `Production approved (${scope.replace(/_/g, ' ')}).`
+          : `Production status updated to "${status}".`,
+        status === 'rejected' ? 'warning' : 'success',
+      );
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Approval update failed.');
     } finally {
@@ -831,16 +1201,161 @@ export function ProductionStudioPanel({
             </p>
           </div>
         </div>
-        <button
-          type="button"
-          onClick={() => void loadData()}
-          disabled={loading}
-          className="inline-flex items-center gap-1.5 self-start rounded border border-stone-300 px-2.5 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-100 disabled:opacity-50 sm:self-auto"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-          Refresh
-        </button>
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          <button
+            type="button"
+            onClick={() => setConceptLabOpen((v) => !v)}
+            className="inline-flex items-center gap-1.5 rounded border border-stone-300 bg-stone-50 px-2.5 py-1.5 text-xs font-medium text-stone-800 hover:bg-stone-100"
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            {conceptLabOpen ? 'Hide Concept Lab' : 'Creative Concept Lab'}
+          </button>
+          <button
+            type="button"
+            onClick={() => void loadData()}
+            disabled={loading}
+            className="inline-flex items-center gap-1.5 rounded border border-stone-300 px-2.5 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-100 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
+        </div>
       </div>
+
+      {/* Collapsible Creative Concept Lab */}
+      {conceptLabOpen && (
+        <div className="border-b border-stone-200 bg-white p-4 space-y-3">
+          <form onSubmit={handleGenerateConcepts} className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-stone-900">
+                Creative Concept Lab — Develop Faceless Short-Form Story Ideas
+              </span>
+              {conceptMeta && (
+                <span
+                  className={`rounded px-2 py-0.5 text-[10px] font-semibold ${
+                    conceptMeta.isAi
+                      ? 'bg-blue-100 text-blue-900'
+                      : 'bg-amber-100 text-amber-900'
+                  }`}
+                >
+                  {conceptMeta.isAi
+                    ? `AI LLM: ${conceptMeta.providerName}`
+                    : `LOCAL DETERMINISTIC • NOT AI${conceptMeta.fallbackUsed ? ' (fallback)' : ''}`}
+                </span>
+              )}
+            </div>
+            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-6">
+              <input
+                type="text"
+                required
+                value={conceptTopic}
+                onChange={(e) => setConceptTopic(e.target.value)}
+                placeholder="Topic or premise (e.g., a friend stealing credit for a secret letter)"
+                className="sm:col-span-2 lg:col-span-2 rounded border border-stone-300 px-2.5 py-1.5 text-xs"
+              />
+              <select
+                value={conceptGenre}
+                onChange={(e) => setConceptGenre(e.target.value)}
+                className="rounded border border-stone-300 bg-white px-2 py-1.5 text-xs"
+              >
+                {CREATIVE_GENRES.map((g) => (
+                  <option key={g} value={g}>
+                    {g.replace(/-/g, ' ')}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={conceptTone}
+                onChange={(e) => setConceptTone(e.target.value)}
+                className="rounded border border-stone-300 bg-white px-2 py-1.5 text-xs"
+              >
+                {['tense', 'cinematic', 'intimate', 'haunting', 'reflective', 'sharp', 'ominous', 'bittersweet'].map((t) => (
+                  <option key={t} value={t}>
+                    tone: {t}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={conceptPacing}
+                onChange={(e) => setConceptPacing(e.target.value as StoryPacing)}
+                className="rounded border border-stone-300 bg-white px-2 py-1.5 text-xs"
+              >
+                <option value="fast-hook">Fast Hook</option>
+                <option value="balanced">Balanced</option>
+                <option value="slow-burn">Slow Burn</option>
+              </select>
+              <select
+                value={conceptDuration}
+                onChange={(e) => setConceptDuration(Number(e.target.value))}
+                className="rounded border border-stone-300 bg-white px-2 py-1.5 text-xs"
+              >
+                {[20, 30, 45, 60, 90, 120].map((d) => (
+                  <option key={d} value={d}>
+                    {d}s target
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={conceptStyle}
+                onChange={(e) => setConceptStyle(e.target.value as StorytellingStyle)}
+                className="rounded border border-stone-300 bg-white px-2 py-1.5 text-xs"
+              >
+                <option value="faceless-thriller">Style: Faceless Thriller</option>
+                <option value="intimate-drama">Style: Intimate Drama</option>
+                <option value="investigative-doc">Style: Investigative Doc</option>
+                <option value="campfire-suspense">Style: Campfire Suspense</option>
+                <option value="twist-noir">Style: Twist Noir</option>
+              </select>
+              <button
+                type="submit"
+                disabled={!canWrite || busyAction !== null || !conceptTopic.trim()}
+                className="inline-flex items-center gap-1.5 rounded bg-stone-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-stone-800 disabled:opacity-50"
+              >
+                {busyAction === 'concepts' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+                Generate 3 Story Concepts
+              </button>
+            </div>
+          </form>
+
+          {conceptMeta?.providerError && (
+            <div className="rounded border border-amber-200 bg-amber-50 px-3 py-1.5 text-[11px] text-amber-950">
+              Provider fallback note: {conceptMeta.providerError}
+            </div>
+          )}
+
+          {concepts.length > 0 && (
+            <div className="grid gap-3 md:grid-cols-3">
+              {concepts.map((c) => (
+                <div key={c.id} className="flex flex-col justify-between rounded-md border border-stone-200 bg-stone-50 p-3 text-xs space-y-2">
+                  <div className="space-y-1">
+                    <div className="flex items-start justify-between gap-2">
+                      <h4 className="font-semibold text-stone-900">{c.title}</h4>
+                      <span className="shrink-0 rounded bg-stone-200 px-1.5 py-0.5 text-[10px] font-medium text-stone-700">
+                        {c.suggested_duration_seconds}s
+                      </span>
+                    </div>
+                    <p className="italic text-stone-800">&ldquo;{c.hook}&rdquo;</p>
+                    <p className="text-[11px] text-stone-600">{c.logline}</p>
+                    <p className="text-[11px] text-stone-600">
+                      <strong>Turn:</strong> {c.twist_direction}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={!canWrite || busyAction !== null}
+                    onClick={() => void handleCreateStoryFromConcept(c)}
+                    className="rounded border border-stone-300 bg-white px-2.5 py-1.5 text-[11px] font-medium text-stone-900 hover:bg-stone-100 disabled:opacity-50"
+                  >
+                    Create Story Draft
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Create / Run Connected Pipeline Bar */}
       <div className="border-b border-stone-200 bg-stone-50 p-4">
@@ -901,6 +1416,41 @@ export function ProductionStudioPanel({
         </div>
 
         <div className="mt-3 flex flex-wrap items-center gap-2">
+          <select
+            aria-label="Story pacing"
+            value={conceptPacing}
+            onChange={(e) => setConceptPacing(e.target.value as StoryPacing)}
+            className="rounded-md border border-stone-300 bg-white px-2 py-2 text-xs text-stone-700"
+          >
+            <option value="fast-hook">Fast Hook</option>
+            <option value="balanced">Balanced Pacing</option>
+            <option value="slow-burn">Slow Burn</option>
+          </select>
+          <select
+            aria-label="Story tone"
+            value={conceptTone}
+            onChange={(e) => setConceptTone(e.target.value)}
+            className="rounded-md border border-stone-300 bg-white px-2 py-2 text-xs text-stone-700"
+          >
+            {['tense', 'cinematic', 'intimate', 'haunting', 'reflective', 'sharp', 'ominous', 'bittersweet'].map((t) => (
+              <option key={t} value={t}>
+                Tone: {t}
+              </option>
+            ))}
+          </select>
+          <select
+            aria-label="Storytelling style"
+            value={conceptStyle}
+            onChange={(e) => setConceptStyle(e.target.value as StorytellingStyle)}
+            className="rounded-md border border-stone-300 bg-white px-2 py-2 text-xs text-stone-700"
+          >
+            <option value="faceless-thriller">Faceless Thriller</option>
+            <option value="intimate-drama">Intimate Drama</option>
+            <option value="investigative-doc">Investigative Doc</option>
+            <option value="campfire-suspense">Campfire Suspense</option>
+            <option value="twist-noir">Twist Noir</option>
+          </select>
+
           <button
             type="button"
             disabled={!canWrite || !selectedStory?.script_production_eligible || busyAction !== null}
@@ -959,6 +1509,7 @@ export function ProductionStudioPanel({
 
         {activeProduction && (
           <div className="flex flex-wrap items-center gap-2 text-xs">
+            <StageStateBadge state={activeProduction.production_stage_state} />
             <span className="rounded bg-stone-100 px-2 py-1 font-medium text-stone-700">
               {activeProduction.disclosure_label}
             </span>
@@ -998,12 +1549,24 @@ export function ProductionStudioPanel({
             {activeTab === 'script' && (
               <form onSubmit={handleSaveScript} className="space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-stone-600">
-                  <span>
-                    Script revision <strong>v{activeProduction.script.revision}</strong> •{' '}
-                    <strong>{activeProduction.script.word_count}</strong> words •{' '}
-                    <strong>{activeProduction.script.estimated_duration_seconds}s</strong> total •{' '}
-                    Provider: <code className="text-[11px]">{activeProduction.script.provider}</code>
-                  </span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span>
+                      Script revision <strong>v{activeProduction.script.revision}</strong> •{' '}
+                      <strong>{activeProduction.script.word_count}</strong> words •{' '}
+                      <strong>{activeProduction.script.estimated_duration_seconds}s</strong> total
+                    </span>
+                    <span
+                      className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                        activeProduction.script.is_ai_generated
+                          ? 'bg-blue-100 text-blue-900'
+                          : 'bg-amber-100 text-amber-900'
+                      }`}
+                    >
+                      {activeProduction.script.is_ai_generated
+                        ? `AI LLM: ${activeProduction.script.provider_name ?? activeProduction.script.provider}`
+                        : `LOCAL DETERMINISTIC${activeProduction.script.fallback_used ? ' (fallback)' : ''}`}
+                    </span>
+                  </div>
                   <button
                     type="submit"
                     disabled={!canWrite || busyAction !== null}
@@ -1013,6 +1576,9 @@ export function ProductionStudioPanel({
                     Save Script &amp; Sync Subtitles
                   </button>
                 </div>
+                {activeProduction.script.generation_note && (
+                  <p className="text-[11px] text-stone-500">{activeProduction.script.generation_note}</p>
+                )}
 
                 <div className="grid gap-3 md:grid-cols-2">
                   <div>
@@ -1106,113 +1672,216 @@ export function ProductionStudioPanel({
               </form>
             )}
 
-            {/* TAB 5: AUDIO */}
+            {/* TAB 5: AUDIO & TTS NARRATION */}
             {activeTab === 'audio' && (
               <div className="space-y-4">
-                <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-950">
-                  <strong>Honest Adapter Notice:</strong> Background ambient audio is synthesized locally into a real playable WAV file only when FFmpeg is installed.
-                  Voiceover narration currently produces a <strong>mock cue sheet</strong> (live TTS client is not yet wired in staging even if <code className="text-[11px]">ELEVENLABS_API_KEY</code> or <code className="text-[11px]">OPENAI_API_KEY</code> is set). Use the browser speech button for an instant client-side preview.
-                </div>
-
-                <div className="grid gap-3 md:grid-cols-4">
-                  <div>
-                    <label className="block text-xs font-medium text-stone-700">Narrator Profile</label>
-                    <input
-                      type="text"
-                      value={narratorVoice}
-                      onChange={(e) => setNarratorVoice(e.target.value)}
-                      disabled={!canWrite}
-                      className="mt-1 w-full rounded border border-stone-300 px-2.5 py-1.5 text-xs"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-stone-700">Ambient Bed Preset</label>
-                    <select
-                      value={bgmPreset}
-                      onChange={(e) => setBgmPreset(e.target.value as BgmPreset)}
-                      disabled={!canWrite}
-                      className="mt-1 w-full rounded border border-stone-300 bg-white px-2.5 py-1.5 text-xs"
+                {/* Real TTS Narration Section */}
+                <div className="rounded-lg border border-stone-200 bg-stone-50 p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-xs font-semibold text-stone-900">
+                        Voiceover Narration (Real TTS Provider)
+                      </h3>
+                      <p className="text-[11px] text-stone-600">
+                        Calm, deep male default voice. Synthesizes per-scene audio clips, measures duration via ffprobe, and syncs SRT/VTT subtitles. Never fakes narration with silence or ambient music.
+                      </p>
+                    </div>
+                    <span
+                      className={`rounded px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                        activeProduction.audio?.narration_audio_ready
+                          ? 'bg-emerald-100 text-emerald-900'
+                          : 'bg-red-100 text-red-900'
+                      }`}
                     >
-                      {BGM_OPTIONS.map((o) => (
-                        <option key={o.id} value={o.id}>
-                          {o.label}
-                        </option>
-                      ))}
-                    </select>
+                      {activeProduction.audio?.narration_audio_ready
+                        ? `Ready (${activeProduction.audio.narration_duration_seconds ?? 0}s)`
+                        : 'Narration Unavailable'}
+                    </span>
                   </div>
-                  <div>
-                    <label className="block text-xs font-medium text-stone-700">
-                      Ambient Volume ({Math.round(bgmVolume * 100)}%)
-                    </label>
-                    <input
-                      type="range"
-                      min={0.05}
-                      max={1}
-                      step={0.05}
-                      value={bgmVolume}
-                      onChange={(e) => setBgmVolume(Number(e.target.value))}
-                      className="mt-2 w-full"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-stone-700">
-                      Ducking ({Math.round(duckingLevel * 100)}%)
-                    </label>
-                    <input
-                      type="range"
-                      min={0.05}
-                      max={0.8}
-                      step={0.05}
-                      value={duckingLevel}
-                      onChange={(e) => setDuckingLevel(Number(e.target.value))}
-                      className="mt-2 w-full"
-                    />
-                  </div>
-                </div>
 
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={!canWrite || busyAction !== null}
-                    onClick={() => void handleGenerateAudio()}
-                    className="inline-flex items-center gap-1.5 rounded-md bg-stone-900 px-3 py-2 text-xs font-medium text-white hover:bg-stone-800 disabled:opacity-50"
-                  >
-                    {busyAction === 'audio' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FileAudio className="h-3.5 w-3.5" />}
-                    Synthesize Ambient WAV &amp; Cue Sheet
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleBrowserSpeechPreview}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-stone-300 bg-white px-3 py-2 text-xs font-medium text-stone-700 hover:bg-stone-100"
-                  >
-                    <Volume2 className="h-3.5 w-3.5" />
-                    {speakingPreview ? 'Stop Browser Preview' : 'Browser Speech Preview'}
-                  </button>
-                  {activeProduction.audio?.ambient_wav_ready && (
+                  {!activeProduction.audio?.narration_audio_ready && (
+                    <div className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950">
+                      <strong>Narration Unavailable — no TTS provider connected.</strong>{' '}
+                      {activeProduction.audio?.narration_error ||
+                        'Configure server-side ELEVENLABS_API_KEY or OPENAI_API_KEY to synthesize real voiceover audio. You can still use the browser speech preview below for editorial review.'}
+                    </div>
+                  )}
+
+                  <div className="grid gap-3 sm:grid-cols-3">
+                    <div>
+                      <label className="block text-xs font-medium text-stone-700">Voice Gender</label>
+                      <select
+                        value={voiceGender}
+                        onChange={(e) => setVoiceGender(e.target.value as 'male' | 'female' | 'neutral')}
+                        disabled={!canWrite}
+                        className="mt-1 w-full rounded border border-stone-300 bg-white px-2.5 py-1.5 text-xs"
+                      >
+                        <option value="male">Male (Default: calm, deep)</option>
+                        <option value="female">Female</option>
+                        <option value="neutral">Neutral</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-stone-700">Voice Profile ID</label>
+                      <input
+                        type="text"
+                        value={voiceId}
+                        onChange={(e) => setVoiceId(e.target.value)}
+                        disabled={!canWrite}
+                        placeholder="onyx"
+                        className="mt-1 w-full rounded border border-stone-300 bg-white px-2.5 py-1.5 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-stone-700">
+                        Speed ({voiceSpeed.toFixed(2)}x)
+                      </label>
+                      <input
+                        type="range"
+                        min={0.7}
+                        max={1.3}
+                        step={0.05}
+                        value={voiceSpeed}
+                        onChange={(e) => setVoiceSpeed(Number(e.target.value))}
+                        disabled={!canWrite}
+                        className="mt-2 w-full"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
-                      onClick={() =>
-                        void downloadAuthenticatedAsset(
-                          `/api/productions/${encodeURIComponent(activeProduction.id)}/media/ambient.wav`,
-                          `${activeProduction.id}-ambient.wav`,
-                        )
-                      }
+                      disabled={!canWrite || busyAction !== null}
+                      onClick={() => void handleSynthesizeNarration()}
+                      className="inline-flex items-center gap-1.5 rounded-md bg-stone-900 px-3 py-2 text-xs font-medium text-white hover:bg-stone-800 disabled:opacity-50"
+                    >
+                      {busyAction === 'narration' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Volume2 className="h-3.5 w-3.5" />}
+                      Synthesize Narration
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleBrowserSpeechPreview}
                       className="inline-flex items-center gap-1.5 rounded-md border border-stone-300 bg-white px-3 py-2 text-xs font-medium text-stone-700 hover:bg-stone-100"
                     >
-                      <Download className="h-3.5 w-3.5" />
-                      Download WAV
+                      <Volume2 className="h-3.5 w-3.5" />
+                      {speakingPreview ? 'Stop Browser Preview' : 'Browser Speech Preview'}
                     </button>
+                  </div>
+
+                  {narrationBlobUrl && activeProduction.audio?.narration_audio_ready && (
+                    <div className="rounded-md border border-emerald-200 bg-white p-3">
+                      <div className="mb-1.5 text-xs font-medium text-emerald-900">
+                        Real TTS Narration Audio ({activeProduction.audio.narration_provider_id}, {activeProduction.audio.narration_duration_seconds}s)
+                      </div>
+                      <audio controls src={narrationBlobUrl} className="w-full" />
+                    </div>
                   )}
                 </div>
 
-                {audioBlobUrl && (
-                  <div className="rounded-md border border-stone-200 bg-stone-50 p-3">
-                    <div className="mb-1.5 text-xs font-medium text-stone-700">
-                      Real Local Ambient Bed Preview ({activeProduction.audio?.bgm_preset}, {Math.round((activeProduction.audio?.ambient_wav_bytes ?? 0) / 1024)} KB)
-                    </div>
-                    <audio controls src={audioBlobUrl} className="w-full" />
+                {/* Ambient Background Bed WAV Section (Explicitly NOT Narration) */}
+                <div className="rounded-lg border border-stone-200 bg-white p-4 space-y-3">
+                  <div>
+                    <h3 className="text-xs font-semibold text-stone-900">
+                      Ambient Background Bed WAV (NOT Narration)
+                    </h3>
+                    <p className="text-[11px] text-stone-600">
+                      Synthesized locally via FFmpeg for background atmosphere only. Ducked under narration when real TTS audio is present.
+                    </p>
                   </div>
-                )}
+
+                  <div className="grid gap-3 md:grid-cols-4">
+                    <div>
+                      <label className="block text-xs font-medium text-stone-700">Cue Label</label>
+                      <input
+                        type="text"
+                        value={narratorVoice}
+                        onChange={(e) => setNarratorVoice(e.target.value)}
+                        disabled={!canWrite}
+                        className="mt-1 w-full rounded border border-stone-300 px-2.5 py-1.5 text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-stone-700">Ambient Bed Preset</label>
+                      <select
+                        value={bgmPreset}
+                        onChange={(e) => setBgmPreset(e.target.value as BgmPreset)}
+                        disabled={!canWrite}
+                        className="mt-1 w-full rounded border border-stone-300 bg-white px-2.5 py-1.5 text-xs"
+                      >
+                        {BGM_OPTIONS.map((o) => (
+                          <option key={o.id} value={o.id}>
+                            {o.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-stone-700">
+                        Ambient Volume ({Math.round(bgmVolume * 100)}%)
+                      </label>
+                      <input
+                        type="range"
+                        min={0.05}
+                        max={1}
+                        step={0.05}
+                        value={bgmVolume}
+                        onChange={(e) => setBgmVolume(Number(e.target.value))}
+                        className="mt-2 w-full"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-stone-700">
+                        Ducking ({Math.round(duckingLevel * 100)}%)
+                      </label>
+                      <input
+                        type="range"
+                        min={0.05}
+                        max={0.8}
+                        step={0.05}
+                        value={duckingLevel}
+                        onChange={(e) => setDuckingLevel(Number(e.target.value))}
+                        className="mt-2 w-full"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={!canWrite || busyAction !== null}
+                      onClick={() => void handleGenerateAudio()}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-stone-300 bg-stone-50 px-3 py-2 text-xs font-medium text-stone-900 hover:bg-stone-100 disabled:opacity-50"
+                    >
+                      {busyAction === 'audio' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FileAudio className="h-3.5 w-3.5" />}
+                      Synthesize Ambient WAV &amp; Cue Sheet
+                    </button>
+                    {activeProduction.audio?.ambient_wav_ready && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void downloadAuthenticatedAsset(
+                            `/api/productions/${encodeURIComponent(activeProduction.id)}/media/ambient.wav`,
+                            `${activeProduction.id}-ambient.wav`,
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-md border border-stone-300 bg-white px-3 py-2 text-xs font-medium text-stone-700 hover:bg-stone-100"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        Download Ambient WAV
+                      </button>
+                    )}
+                  </div>
+
+                  {audioBlobUrl && (
+                    <div className="rounded-md border border-stone-200 bg-stone-50 p-3">
+                      <div className="mb-1.5 text-xs font-medium text-stone-700">
+                        Ambient Bed Preview ({activeProduction.audio?.bgm_preset}, {Math.round((activeProduction.audio?.ambient_wav_bytes ?? 0) / 1024)} KB) — Background Only
+                      </div>
+                      <audio controls src={audioBlobUrl} className="w-full" />
+                    </div>
+                  )}
+                </div>
 
                 {activeProduction.audio && (
                   <div className="overflow-x-auto">
@@ -1234,8 +1903,14 @@ export function ProductionStudioPanel({
                             <td className="py-2 pr-3 font-medium text-stone-900">{cue.speaker}</td>
                             <td className="py-2 pr-3 text-stone-700">{cue.text}</td>
                             <td className="py-2">
-                              <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-900">
-                                mock cue
+                              <span
+                                className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                  cue.is_simulated
+                                    ? 'bg-amber-100 text-amber-900'
+                                    : 'bg-emerald-100 text-emerald-900'
+                                }`}
+                              >
+                                {cue.is_simulated ? 'cue only' : 'narration synced'}
                               </span>
                             </td>
                           </tr>
@@ -1247,12 +1922,12 @@ export function ProductionStudioPanel({
               </div>
             )}
 
-            {/* TAB 6: VISUAL STORYBOARDS (Pure React JSX — no dangerouslySetInnerHTML) */}
+            {/* TAB 6: VISUAL SCENES & ASSET LIBRARY (authenticated img blobs — no dangerouslySetInnerHTML) */}
             {activeTab === 'visuals' && (
               <div className="space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="text-xs text-stone-600">
-                    Genre-styled SVG storyboard preview frames (not AI-generated imagery). External AI image/video clients are not yet wired in this staging runtime.
+                    Layered faceless-storytelling scene illustrations saved in the Reusable Asset Library ({libraryAssets.length} asset(s)). Uses consistent character silhouettes when no AI image API is configured.
                   </p>
                   <button
                     type="button"
@@ -1261,61 +1936,115 @@ export function ProductionStudioPanel({
                     className="inline-flex items-center gap-1.5 rounded-md bg-stone-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-stone-800 disabled:opacity-50"
                   >
                     {busyAction === 'visuals' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ImageIcon className="h-3.5 w-3.5" />}
-                    Regenerate Storyboards
+                    Regenerate Scene Visuals
                   </button>
                 </div>
 
                 {!activeProduction.visuals ? (
-                  <p className="py-6 text-center text-xs text-stone-500">No storyboards generated yet.</p>
+                  <p className="py-6 text-center text-xs text-stone-500">No scene visuals generated yet.</p>
                 ) : (
                   <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                    {activeProduction.visuals.frames.map((frame) => (
-                      <div key={frame.scene_number} className="overflow-hidden rounded-lg border border-stone-200 bg-white">
-                        <div
-                          className="flex flex-col justify-between p-4 text-white"
-                          style={{
-                            background: `linear-gradient(135deg, ${frame.bg_start}, ${frame.bg_end})`,
-                            minHeight: frame.aspect_ratio === '16:9' ? '150px' : '220px',
-                          }}
-                        >
-                          <div className="flex items-center justify-between text-[10px] font-semibold tracking-wider uppercase">
-                            <span style={{ color: frame.accent_color }}>
-                              Scene {frame.scene_number} • {frame.mood}
-                            </span>
-                            <span className="opacity-75">{frame.aspect_ratio}</span>
-                          </div>
-                          <div className="my-3 text-center">
-                            <div className="text-[10px] tracking-widest uppercase opacity-60">
-                              Storyboard Preview
-                            </div>
-                            <p className="mt-1 text-xs leading-snug opacity-90">{frame.visual_prompt}</p>
-                          </div>
-                          <div className="rounded bg-black/50 px-2.5 py-2 text-center text-xs font-medium">
-                            {frame.caption_text}
-                          </div>
-                          <div className="mt-2 flex items-center justify-between text-[10px] opacity-70">
-                            <span>{frame.camera_direction.slice(0, 32)}</span>
-                            <span>{activeProduction.render.watermark.text}</span>
-                          </div>
-                        </div>
-                        <div className="flex items-center justify-between border-t border-stone-200 px-3 py-2 text-xs">
-                          <span className="text-stone-500">{frame.shot_type}</span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void downloadAuthenticatedAsset(
-                                `/api/productions/${encodeURIComponent(activeProduction.id)}/media/scene/${frame.scene_number}.svg`,
-                                `${activeProduction.id}-scene-${frame.scene_number}.svg`,
-                              )
-                            }
-                            className="inline-flex items-center gap-1 font-medium text-stone-800 hover:underline"
+                    {activeProduction.visuals.frames.map((frame) => {
+                      const imgUrl = frame.asset_id ? assetBlobUrls[frame.asset_id] : null;
+                      return (
+                        <div key={frame.scene_number} className="overflow-hidden rounded-lg border border-stone-200 bg-white flex flex-col">
+                          <div
+                            className="relative flex items-center justify-center overflow-hidden"
+                            style={{
+                              background: `linear-gradient(135deg, ${frame.bg_start}, ${frame.bg_end})`,
+                              minHeight: frame.aspect_ratio === '16:9' ? '150px' : '220px',
+                            }}
                           >
-                            <Download className="h-3 w-3" />
-                            SVG
-                          </button>
+                            {imgUrl ? (
+                              <img
+                                src={imgUrl}
+                                alt={`Scene ${frame.scene_number} visual illustration`}
+                                className="max-h-72 w-full object-contain"
+                              />
+                            ) : (
+                              <div className="p-4 text-center text-white text-xs opacity-80">
+                                Scene {frame.scene_number} • {frame.mood}
+                              </div>
+                            )}
+                            <span
+                              className={`absolute top-2 right-2 rounded px-1.5 py-0.5 text-[9px] font-semibold uppercase ${
+                                frame.is_ai_generated
+                                  ? 'bg-blue-100 text-blue-900'
+                                  : 'bg-amber-100 text-amber-950'
+                              }`}
+                            >
+                              {frame.is_ai_generated ? 'AI Generated' : 'Local Illustration'}
+                            </span>
+                          </div>
+                          <div className="p-3 space-y-2 text-xs flex-1 flex flex-col justify-between">
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between gap-2 font-semibold text-stone-900">
+                                <span>Scene {frame.scene_number}</span>
+                                <span className="font-normal text-[11px] text-stone-500">{frame.shot_type}</span>
+                              </div>
+                              {frame.character_appearance_snapshot && (
+                                <p className="text-[11px] text-stone-600">
+                                  <strong>Characters:</strong> {frame.character_appearance_snapshot}
+                                </p>
+                              )}
+                            </div>
+
+                            <div className="space-y-1.5 pt-2 border-t border-stone-100">
+                              {canWrite && libraryAssets.length > 0 && (
+                                <div className="flex items-center gap-1.5">
+                                  <select
+                                    aria-label={`Assign library asset to Scene ${frame.scene_number}`}
+                                    value={assignChoiceByScene[frame.scene_number] ?? ''}
+                                    onChange={(e) =>
+                                      setAssignChoiceByScene((prev) => ({
+                                        ...prev,
+                                        [frame.scene_number]: e.target.value,
+                                      }))
+                                    }
+                                    className="min-w-0 flex-1 rounded border border-stone-300 bg-white px-2 py-1 text-[11px]"
+                                  >
+                                    <option value="">Swap from Library...</option>
+                                    {libraryAssets.map((ast) => (
+                                      <option key={ast.id} value={ast.id}>
+                                        {ast.title} ({ast.asset_source})
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <button
+                                    type="button"
+                                    disabled={!assignChoiceByScene[frame.scene_number] || busyAction !== null}
+                                    onClick={() => void handleAssignLibraryAsset(frame.scene_number)}
+                                    className="shrink-0 rounded border border-stone-300 bg-stone-50 px-2 py-1 text-[11px] font-medium text-stone-800 hover:bg-stone-100 disabled:opacity-50"
+                                  >
+                                    Assign
+                                  </button>
+                                </div>
+                              )}
+                              <div className="flex items-center justify-between">
+                                <span className="text-[10px] font-mono text-stone-500">
+                                  {frame.asset_id ? frame.asset_id.slice(0, 12) : 'legacy svg'}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void downloadAuthenticatedAsset(
+                                      frame.asset_id
+                                        ? `/api/assets/${encodeURIComponent(frame.asset_id)}/file`
+                                        : `/api/productions/${encodeURIComponent(activeProduction.id)}/media/scene/${frame.scene_number}.svg`,
+                                      `${activeProduction.id}-scene-${frame.scene_number}.${frame.mime_type === 'image/png' ? 'png' : 'svg'}`,
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1 font-medium text-stone-800 hover:underline"
+                                >
+                                  <Download className="h-3 w-3" />
+                                  {frame.mime_type === 'image/png' ? 'PNG' : 'SVG'}
+                                </button>
+                              </div>
+                            </div>
+                          </div>
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -1376,14 +2105,33 @@ export function ProductionStudioPanel({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    aria-label="Scene transition style"
+                    value={renderTransition}
+                    onChange={(e) => setRenderTransition(e.target.value as 'cut' | 'fade')}
+                    disabled={!canWrite}
+                    className="rounded-md border border-stone-300 bg-white px-2.5 py-2 text-xs text-stone-700"
+                  >
+                    <option value="fade">Transition: Fade</option>
+                    <option value="cut">Transition: Cut</option>
+                  </select>
+                  <button
+                    type="button"
+                    disabled={!canWrite || busyAction !== null}
+                    onClick={() => void handleComposeFullVideo()}
+                    className="inline-flex items-center gap-1.5 rounded-md bg-stone-900 px-3 py-2 text-xs font-medium text-white hover:bg-stone-800 disabled:opacity-50"
+                  >
+                    {busyAction === 'compose' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+                    Compose Full Video (10-Step)
+                  </button>
                   <button
                     type="button"
                     disabled={!canWrite || busyAction !== null}
                     onClick={() => void handleRenderVideo()}
-                    className="inline-flex items-center gap-1.5 rounded-md bg-stone-900 px-3 py-2 text-xs font-medium text-white hover:bg-stone-800 disabled:opacity-50"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-stone-300 bg-white px-3 py-2 text-xs font-medium text-stone-800 hover:bg-stone-100 disabled:opacity-50"
                   >
                     {busyAction === 'render' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Film className="h-3.5 w-3.5" />}
-                    Render Storyboard MP4 &amp; Run QC
+                    Render MP4 &amp; Run QC
                   </button>
                   {activeProduction.render.mp4_artifact_ready && (
                     <button
@@ -1477,7 +2225,15 @@ export function ProductionStudioPanel({
                           : 'No MP4 video rendered yet (storyboard preview package only).'}
                       </p>
                       <p>
-                        <strong>Audio:</strong> Ambient background bed only — no TTS voiceover narration synthesized.
+                        <strong>Audio:</strong>{' '}
+                        {activeProduction.render.narration_mixed_in
+                          ? 'Real TTS voiceover narration mixed with ducked ambient background bed.'
+                          : 'Ambient background bed only — no TTS voiceover narration synthesized.'}
+                      </p>
+                      <p>
+                        <strong>Stage State:</strong>{' '}
+                        <span className="font-mono">{activeProduction.production_stage_state ?? 'draft_script'}</span>
+                        {activeProduction.render.verified_mp4 ? ' • Verified MP4 integrity' : ''}
                       </p>
                     </div>
                   </div>
@@ -1560,10 +2316,46 @@ export function ProductionStudioPanel({
                   </div>
                 )}
 
+                {activeProduction.production_readiness && (
+                  <div
+                    className={`rounded-lg border px-4 py-3 text-xs space-y-1.5 ${
+                      activeProduction.production_readiness.is_production_ready
+                        ? 'border-emerald-300 bg-emerald-50 text-emerald-950'
+                        : 'border-amber-300 bg-amber-50 text-amber-950'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <strong>Production-Readiness Gate</strong>
+                      <span className="rounded bg-white/80 px-2 py-0.5 font-mono text-[10px] font-semibold uppercase">
+                        {activeProduction.production_readiness.readiness_status.replace(/_/g, ' ')}
+                      </span>
+                    </div>
+                    {activeProduction.production_readiness.blockers.length > 0 && (
+                      <ul className="list-disc pl-5 text-[11px] space-y-0.5">
+                        {activeProduction.production_readiness.blockers.map((b, i) => (
+                          <li key={i}>{b}</li>
+                        ))}
+                      </ul>
+                    )}
+                    {activeProduction.production_readiness.is_production_ready && (
+                      <p className="text-[11px]">
+                        All strict completion criteria met (real narration, complete visuals, valid subtitles, verified MP4, passing QC).
+                      </p>
+                    )}
+                  </div>
+                )}
+
                 <div className="rounded-lg border border-stone-200 bg-stone-50 p-4 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-xs font-semibold text-stone-900">Human Approval Decision (ADMIN required)</span>
-                    <ApprovalBadge status={activeProduction.approval.status} />
+                    <div className="flex items-center gap-2">
+                      {activeProduction.approval.approval_scope && (
+                        <span className="rounded bg-stone-200 px-1.5 py-0.5 font-mono text-[10px] text-stone-800">
+                          scope: {activeProduction.approval.approval_scope}
+                        </span>
+                      )}
+                      <ApprovalBadge status={activeProduction.approval.status} />
+                    </div>
                   </div>
                   <textarea
                     rows={2}
@@ -1577,11 +2369,24 @@ export function ProductionStudioPanel({
                     <button
                       type="button"
                       disabled={!canApprove || busyAction !== null}
-                      onClick={() => void handleReviewApproval('approved')}
+                      onClick={() => void handleReviewApproval('approved', 'storyboard_preview')}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-emerald-600 bg-white px-3 py-1.5 text-xs font-medium text-emerald-800 hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      Approve Storyboard Preview
+                    </button>
+                    <button
+                      type="button"
+                      disabled={
+                        !canApprove ||
+                        !activeProduction.production_readiness?.is_production_ready ||
+                        busyAction !== null
+                      }
+                      onClick={() => void handleReviewApproval('approved', 'completed_production')}
                       className="inline-flex items-center gap-1.5 rounded-md bg-emerald-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       <CheckCircle2 className="h-3.5 w-3.5" />
-                      Approve for Publishing
+                      Approve Completed Production
                     </button>
                     <button
                       type="button"
@@ -1805,6 +2610,28 @@ function ApprovalBadge({ status }: { status: string }) {
   return (
     <span className="rounded bg-stone-200 px-2 py-0.5 text-[11px] font-semibold text-stone-700">
       Pending Review
+    </span>
+  );
+}
+
+function StageStateBadge({ state }: { state?: ProductionStageState }) {
+  if (state === 'completed_narrated_video') {
+    return (
+      <span className="rounded bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold text-emerald-900">
+        Completed Narrated Video
+      </span>
+    );
+  }
+  if (state === 'storyboard_preview') {
+    return (
+      <span className="rounded bg-blue-100 px-2 py-0.5 text-[11px] font-semibold text-blue-900">
+        Storyboard Preview
+      </span>
+    );
+  }
+  return (
+    <span className="rounded bg-stone-200 px-2 py-0.5 text-[11px] font-semibold text-stone-700">
+      Draft Script
     </span>
   );
 }

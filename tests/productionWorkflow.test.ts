@@ -414,13 +414,17 @@ describe('Stages 4–12 — Complete Storytelling Production Workflow', () => {
       .set('Authorization', `Bearer ${viewerToken}`);
     expect([400, 404]).toContain(badScene.status);
 
-    // Provider registry exposes honest modes
+    // Provider registry exposes truthful 5-state modes
     const provRes = await request(app).get('/api/providers').set('Authorization', `Bearer ${viewerToken}`);
     expect(provRes.status).toBe(200);
-    const audioProv = provRes.body.providers.find((p: { id: string }) => p.id === 'audio-voice-adapter');
-    expect(audioProv.mode).toBe('mock_adapter');
+    const ttsProv = provRes.body.providers.find((p: { id: string }) => p.id === 'tts-elevenlabs');
+    expect(ttsProv.mode).toBe('awaiting_credentials');
+    expect(ttsProv.clientImplemented).toBe(true);
+    const localStoryProv = provRes.body.providers.find((p: { id: string }) => p.id === 'story-llm-local');
+    expect(localStoryProv.mode).toBe('operational_local');
     const ytProv = provRes.body.providers.find((p: { id: string }) => p.id === 'publisher-youtube');
     expect(ytProv.mode).toBe('awaiting_credentials');
+    expect(ytProv.clientImplemented).toBe(false);
 
     // Schedules CRUD & trigger
     const schedRes = await request(app)
@@ -456,6 +460,7 @@ describe('Stages 4–12 — Complete Storytelling Production Workflow', () => {
     setMediaToolchainOverrideForTests({
       ffmpegAvailable: false,
       ffmpegPath: null,
+      ffprobePath: null,
       fontPath: null,
       librsvgAvailable: false,
       subtitlesFilterAvailable: false,
@@ -529,9 +534,8 @@ describe('Stages 4–12 — Complete Storytelling Production Workflow', () => {
     const withCreds = getProviderRegistryStatus(fakeCredsEnv).providers;
     const withoutCreds = getProviderRegistryStatus({}).providers;
 
+    // Credentials alone MUST NEVER make unimplemented publishing adapters appear operational
     const unwiredIds = [
-      'audio-voice-adapter',
-      'visual-storyboard-adapter',
       'publisher-youtube',
       'publisher-tiktok',
       'publisher-instagram',
@@ -543,15 +547,34 @@ describe('Stages 4–12 — Complete Storytelling Production Workflow', () => {
       const p = withCreds.find((item) => item.id === id);
       expect(p, `Expected provider ${id}`).toBeDefined();
       expect(p!.clientImplemented).toBe(false);
+      expect(p!.liveVerified).toBe(false);
       expect(p!.mode).not.toBe('operational_local');
-      expect(p!.mode).toBe('mock_adapter');
+      expect(p!.mode).toBe('unimplemented');
+
+      const without = withoutCreds.find((item) => item.id === id);
+      expect(without, `Expected provider ${id} without creds`).toBeDefined();
+      expect(without!.mode).toBe('awaiting_credentials');
+      expect(without!.clientImplemented).toBe(false);
     }
 
-    for (const id of ['publisher-youtube', 'publisher-tiktok', 'publisher-instagram', 'publisher-facebook', 'publisher-x']) {
-      const p = withoutCreds.find((item) => item.id === id);
+    // Implemented external API clients transition from awaiting_credentials -> configured_unverified (never liveVerified)
+    const implementedApiIds = [
+      'story-llm-openai-compat',
+      'tts-elevenlabs',
+      'tts-openai',
+      'visual-image-gen-api',
+    ];
+
+    for (const id of implementedApiIds) {
+      const p = withCreds.find((item) => item.id === id);
       expect(p, `Expected provider ${id}`).toBeDefined();
-      expect(p!.mode).toBe('awaiting_credentials');
-      expect(p!.clientImplemented).toBe(false);
+      expect(p!.clientImplemented).toBe(true);
+      expect(p!.liveVerified).toBe(false);
+      expect(p!.mode).toBe('configured_unverified');
+
+      const without = withoutCreds.find((item) => item.id === id);
+      expect(without, `Expected provider ${id} without creds`).toBeDefined();
+      expect(without!.mode).toBe('awaiting_credentials');
     }
   });
 });

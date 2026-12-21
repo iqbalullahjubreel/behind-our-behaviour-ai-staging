@@ -38,6 +38,7 @@ interface StoryCharacter {
   id: string;
   name: string;
   description: string;
+  visual_appearance?: string;
   personality_traits: string[];
   motivations: string[];
   goals: string[];
@@ -196,6 +197,7 @@ interface StoryProject {
   }>;
   continuity_report?: {
     issues: string[];
+    warnings?: string[];
     character_episode_map: Record<string, string[]>;
   };
   created_by: StoryActor | null;
@@ -293,6 +295,7 @@ export function StoryStudioPanel({
   const [editingCharacterId, setEditingCharacterId] = useState<string | null>(null);
   const [charName, setCharName] = useState('');
   const [charDesc, setCharDesc] = useState('');
+  const [charVisualAppearance, setCharVisualAppearance] = useState('');
   const [charTraits, setCharTraits] = useState('');
   const [charMotivations, setCharMotivations] = useState('');
   const [charGoals, setCharGoals] = useState('');
@@ -421,6 +424,7 @@ export function StoryStudioPanel({
       setEditingCharacterId(null);
       setCharName('');
       setCharDesc('');
+      setCharVisualAppearance('');
       setCharTraits('');
       setCharMotivations('');
       setCharGoals('');
@@ -465,6 +469,7 @@ export function StoryStudioPanel({
     setEditingCharacterId(ch.id);
     setCharName(ch.name);
     setCharDesc(ch.description);
+    setCharVisualAppearance(ch.visual_appearance ?? '');
     setCharTraits(ch.personality_traits.join(', '));
     setCharMotivations(ch.motivations.join('\n'));
     setCharGoals(ch.goals.join('\n'));
@@ -619,6 +624,7 @@ export function StoryStudioPanel({
         body: JSON.stringify({
           name: charName.trim(),
           description: charDesc.trim(),
+          visual_appearance: charVisualAppearance.trim(),
           personality_traits: splitComma(charTraits),
           motivations: splitLines(charMotivations),
           goals: splitLines(charGoals),
@@ -1306,6 +1312,11 @@ export function StoryStudioPanel({
                         </div>
                       </div>
                       {ch.description && <p className="text-stone-700">{ch.description}</p>}
+                      {ch.visual_appearance && (
+                        <p className="text-[11px] text-stone-600">
+                          <strong>Visual appearance:</strong> {ch.visual_appearance}
+                        </p>
+                      )}
                       {ch.personality_traits.length > 0 && (
                         <div className="flex flex-wrap gap-1">
                           {ch.personality_traits.map((t) => (
@@ -1437,6 +1448,18 @@ export function StoryStudioPanel({
                     placeholder="Description & role in story..."
                     className="w-full rounded border border-stone-300 bg-white px-2.5 py-1.5 text-xs"
                   />
+                  <div>
+                    <label className="block text-[11px] font-medium text-stone-700">
+                      Visual Appearance (for consistent scenes)
+                    </label>
+                    <input
+                      type="text"
+                      value={charVisualAppearance}
+                      onChange={(e) => setCharVisualAppearance(e.target.value)}
+                      placeholder="Tall, dark trench coat, round glasses, calm silhouette"
+                      className="mt-1 w-full rounded border border-stone-300 bg-white px-2.5 py-1.5 text-xs"
+                    />
+                  </div>
                   <div className="grid gap-3 md:grid-cols-2">
                     <textarea
                       rows={2}
@@ -1683,6 +1706,17 @@ export function StoryStudioPanel({
                   </ul>
                 </div>
               )}
+              {activeStory.continuity_report?.warnings &&
+                activeStory.continuity_report.warnings.length > 0 && (
+                  <div className="rounded-md border border-amber-200 bg-amber-50 p-3 text-amber-950">
+                    <div className="font-semibold">Continuity Warnings</div>
+                    <ul className="mt-1 list-disc pl-5">
+                      {activeStory.continuity_report.warnings.map((w, idx) => (
+                        <li key={idx}>{w}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
 
               {activeStory.episodes.length === 0 ? (
                 <p className="italic text-stone-500">

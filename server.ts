@@ -71,6 +71,8 @@ import { getProviderRegistryStatus, getPublishingAdapterStatuses } from './src/s
 import { readMediaBuffer } from './src/server/media.js';
 import {
   ProductionError,
+  assignLibraryAssetToScene,
+  composeFullProductionVideo,
   createProductionFromStory,
   generateAudioProduction,
   generateVisualStoryboards,
@@ -80,8 +82,16 @@ import {
   reviewProductionApproval,
   runEndToEndProductionPipeline,
   runProductionQC,
+  synthesizeProductionNarrationForPackage,
   updateProductionScript,
 } from './src/server/production.js';
+import { CREATIVE_OPTIONS, generateStoryConcepts } from './src/server/creativeEngine.js';
+import { DEFAULT_VOICE_SETTINGS } from './src/server/narration.js';
+import {
+  VisualAssetSource,
+  listVisualAssets,
+  readVisualAssetBuffer,
+} from './src/server/visualAssets.js';
 import {
   PublishingError,
   confirmManualUpload,
@@ -977,6 +987,97 @@ export function createApp(options?: {
     return res.json(getProviderRegistryStatus());
   });
 
+  app.get('/api/creative/options', requireAuth, requirePermission('production:read'), (_req, res) => {
+    return res.json({
+      options: CREATIVE_OPTIONS,
+      defaultVoice: DEFAULT_VOICE_SETTINGS,
+      providers: getProviderRegistryStatus(),
+    });
+  });
+
+  app.post('/api/creative/concepts', requireAuth, requirePermission('production:write'), async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const topic = typeof body.topic === 'string' ? body.topic.trim() : '';
+      if (!topic) {
+        return res.status(400).json({ error: 'topic is required to generate story concepts.' });
+      }
+      const result = await generateStoryConcepts({
+        topic,
+        researchSummary:
+          typeof body.researchSummary === 'string' ? body.researchSummary.trim() : undefined,
+        controls: {
+          genre: typeof body.genre === 'string' ? body.genre.trim() : undefined,
+          tone: typeof body.tone === 'string' ? body.tone.trim() : undefined,
+          pacing: body.pacing,
+          audience: typeof body.audience === 'string' ? body.audience.trim() : undefined,
+          style: body.style,
+          targetDurationSeconds:
+            body.targetDurationSeconds !== undefined ? Number(body.targetDurationSeconds) : undefined,
+          aspectRatio: body.aspectRatio,
+          includeDialogue: body.includeDialogue,
+          classification: body.classification,
+        },
+        providerPreference: body.providerPreference,
+        allowFallbackOnError: body.allowFallbackOnError !== false,
+      });
+      return res.json(result);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Failed to generate story concepts';
+      return res.status(502).json({ error: msg });
+    }
+  });
+
+  app.get('/api/assets', requireAuth, requirePermission('production:read'), (req, res) => {
+    const allowedSources = new Set<VisualAssetSource>([
+      'ai_generated',
+      'local_illustration',
+      'placeholder_card',
+    ]);
+    const rawSource = typeof req.query.assetSource === 'string' ? req.query.assetSource.trim() : '';
+    const assets = listVisualAssets({
+      storyId:
+        typeof req.query.storyId === 'string' && req.query.storyId.trim()
+          ? req.query.storyId.trim()
+          : undefined,
+      productionId:
+        typeof req.query.productionId === 'string' && req.query.productionId.trim()
+          ? req.query.productionId.trim()
+          : undefined,
+      assetSource: allowedSources.has(rawSource as VisualAssetSource)
+        ? (rawSource as VisualAssetSource)
+        : undefined,
+    });
+    return res.json({ assets, persistence: 'in-memory' });
+  });
+
+  app.get(
+    '/api/assets/:assetId/file',
+    requireAuth,
+    requirePermission('production:read'),
+    async (req, res) => {
+      try {
+        const assetId = typeof req.params.assetId === 'string' ? req.params.assetId.trim() : '';
+        if (!/^ast-[a-zA-Z0-9-]+$/.test(assetId)) {
+          return res.status(400).json({ error: 'Invalid asset id.' });
+        }
+        const loaded = await readVisualAssetBuffer(assetId);
+        if (!loaded) {
+          return res.status(404).json({ error: 'Visual asset not found.' });
+        }
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        if (loaded.asset.mime_type === 'image/svg+xml') {
+          res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+        }
+        res.setHeader('Content-Type', loaded.asset.mime_type);
+        res.setHeader('Content-Length', String(loaded.buffer.length));
+        return res.send(loaded.buffer);
+      } catch {
+        return res.status(500).json({ error: 'Failed to read visual asset.' });
+      }
+    },
+  );
+
   app.get('/api/logs', requireAuth, requirePermission('jobs:read'), (req, res) => {
     const allowedLevels = new Set(['info', 'warn', 'error']);
     const allowedCategories = new Set([
@@ -1071,6 +1172,14 @@ export function createApp(options?: {
         aspectRatio: body.aspectRatio,
         watermarkText: body.watermarkText,
         watermarkPosition: body.watermarkPosition,
+        tone: typeof body.tone === 'string' ? body.tone : undefined,
+        pacing: body.pacing,
+        style: body.style,
+        audience: typeof body.audience === 'string' ? body.audience : undefined,
+        includeDialogue: typeof body.includeDialogue === 'boolean' ? body.includeDialogue : undefined,
+        targetDurationSeconds:
+          body.targetDurationSeconds !== undefined ? Number(body.targetDurationSeconds) : undefined,
+        providerPreference: body.providerPreference,
         actor,
       });
       return res.status(201).json(created);
@@ -1101,6 +1210,14 @@ export function createApp(options?: {
           bgmPreset: body.bgmPreset,
           watermarkText: body.watermarkText,
           watermarkPosition: body.watermarkPosition,
+          tone: typeof body.tone === 'string' ? body.tone : undefined,
+          pacing: body.pacing,
+          style: body.style,
+          audience: typeof body.audience === 'string' ? body.audience : undefined,
+          includeDialogue: typeof body.includeDialogue === 'boolean' ? body.includeDialogue : undefined,
+          targetDurationSeconds:
+            body.targetDurationSeconds !== undefined ? Number(body.targetDurationSeconds) : undefined,
+          providerPreference: body.providerPreference,
           actor,
         });
         return res.status(201).json(created);
@@ -1171,6 +1288,7 @@ export function createApp(options?: {
         const updated = await generateVisualStoryboards(req.params.productionId, {
           aspectRatio: body.aspectRatio,
           stylePreset: body.stylePreset,
+          providerPreference: body.providerPreference,
           actor,
         });
         return res.json(updated);
@@ -1179,6 +1297,60 @@ export function createApp(options?: {
           return res.status(error.statusCode).json({ error: error.message });
         }
         const msg = error instanceof Error ? error.message : 'Failed to generate storyboards';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.post(
+    '/api/productions/:productionId/visuals/assign',
+    requireAuth,
+    requirePermission('production:write'),
+    async (req, res) => {
+      try {
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const sceneNumber = Number(body.sceneNumber);
+        const assetId = typeof body.assetId === 'string' ? body.assetId.trim() : '';
+        if (!Number.isInteger(sceneNumber) || sceneNumber < 1 || !assetId) {
+          return res.status(400).json({ error: 'Valid sceneNumber and assetId are required.' });
+        }
+        const actor = req.auth ? { userId: req.auth.user.id, role: req.auth.user.role } : null;
+        const updated = await assignLibraryAssetToScene(
+          req.params.productionId,
+          sceneNumber,
+          assetId,
+          actor,
+        );
+        return res.json(updated);
+      } catch (error) {
+        if (error instanceof ProductionError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to assign library asset';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.post(
+    '/api/productions/:productionId/narration',
+    requireAuth,
+    requirePermission('production:write'),
+    async (req, res) => {
+      try {
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const actor = req.auth ? { userId: req.auth.user.id, role: req.auth.user.role } : null;
+        const updated = await synthesizeProductionNarrationForPackage(req.params.productionId, {
+          voiceSettings: body.voiceSettings && typeof body.voiceSettings === 'object' ? body.voiceSettings : undefined,
+          providerPreference: body.providerPreference,
+          actor,
+        });
+        return res.json(updated);
+      } catch (error) {
+        if (error instanceof ProductionError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to synthesize narration';
         return res.status(500).json({ error: msg });
       }
     },
@@ -1194,6 +1366,7 @@ export function createApp(options?: {
         const actor = req.auth ? { userId: req.auth.user.id, role: req.auth.user.role } : null;
         const updated = await renderProductionVideo(req.params.productionId, {
           aspectRatio: body.aspectRatio,
+          transition: body.transition === 'fade' ? 'fade' : 'cut',
           watermarkText: body.watermarkText,
           watermarkPosition: body.watermarkPosition,
           watermarkOpacity: body.watermarkOpacity,
@@ -1206,6 +1379,35 @@ export function createApp(options?: {
           return res.status(error.statusCode).json({ error: error.message });
         }
         const msg = error instanceof Error ? error.message : 'Failed to render video';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.post(
+    '/api/productions/:productionId/compose',
+    requireAuth,
+    requirePermission('production:write'),
+    async (req, res) => {
+      try {
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const actor = req.auth ? { userId: req.auth.user.id, role: req.auth.user.role } : null;
+        const updated = await composeFullProductionVideo(req.params.productionId, {
+          aspectRatio: body.aspectRatio,
+          transition: body.transition === 'cut' ? 'cut' : 'fade',
+          watermarkText: body.watermarkText,
+          watermarkPosition: body.watermarkPosition,
+          watermarkOpacity: body.watermarkOpacity,
+          watermarkEnabled: body.watermarkEnabled,
+          voiceSettings: body.voiceSettings && typeof body.voiceSettings === 'object' ? body.voiceSettings : undefined,
+          actor,
+        });
+        return res.json(updated);
+      } catch (error) {
+        if (error instanceof ProductionError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to compose production video';
         return res.status(500).json({ error: msg });
       }
     },
@@ -1242,6 +1444,7 @@ export function createApp(options?: {
         const canApprove = roleHasPermission(req.auth.user.role, 'production:approve');
         const updated = await reviewProductionApproval(req.params.productionId, {
           status: req.body?.status,
+          scope: req.body?.scope,
           notes: req.body?.notes,
           actor: { userId: req.auth.user.id, role: req.auth.user.role },
           canApprove,
@@ -1342,6 +1545,48 @@ export function createApp(options?: {
         return res.status(500).json({ error: 'Failed to read ambient audio.' });
       }
     },
+  );
+
+  async function serveNarrationMedia(req: express.Request, res: express.Response) {
+    try {
+      const productionId = typeof req.params.productionId === 'string' ? req.params.productionId : '';
+      const prod = await getProduction(productionId);
+      if (!prod.audio?.narration_audio_ready || !prod.audio.narration_audio_file) {
+        return res.status(404).json({ error: 'Real TTS narration audio is unavailable.' });
+      }
+      const buf = await readMediaBuffer(productionId, prod.audio.narration_audio_file);
+      if (!buf) {
+        return res.status(404).json({ error: 'Real TTS narration audio is unavailable.' });
+      }
+      const mime = prod.audio.narration_mime_type || 'audio/mpeg';
+      const ext = mime === 'audio/wav' ? 'wav' : 'mp3';
+      return sendRangeMedia(
+        req,
+        res,
+        buf,
+        mime,
+        `${productionId.replace(/[^a-zA-Z0-9_-]/g, '')}-narration.${ext}`,
+      );
+    } catch (error) {
+      if (error instanceof ProductionError) {
+        return res.status(error.statusCode).json({ error: error.message });
+      }
+      return res.status(500).json({ error: 'Failed to read narration audio.' });
+    }
+  }
+
+  app.get(
+    '/api/productions/:productionId/media/narration.mp3',
+    requireAuth,
+    requirePermission('production:read'),
+    serveNarrationMedia,
+  );
+
+  app.get(
+    '/api/productions/:productionId/media/narration.wav',
+    requireAuth,
+    requirePermission('production:read'),
+    serveNarrationMedia,
   );
 
   app.get(

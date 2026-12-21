@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { StoryUniverseContext } from './creativeEngine.js';
 import type { ResearchDossier } from './dossier.js';
 import { store } from './store.js';
 
@@ -66,9 +67,15 @@ export const SUGGESTED_STORY_GENRES: readonly string[] = [
   'suspense',
   'human-drama',
   'psychological-thriller',
+  'betrayal',
+  'ambition',
+  'jealousy',
+  'friendship',
+  'family-secrets',
   'survival',
   'emotional',
   'documented-real-life',
+  'inspired-by-real-events',
   'original-fiction',
   'behavioural-psychology',
   'historical-drama',
@@ -139,6 +146,7 @@ export interface StoryCharacter {
   id: string;
   name: string;
   description: string;
+  visual_appearance?: string;
   personality_traits: string[];
   motivations: string[];
   goals: string[];
@@ -643,9 +651,11 @@ function refreshStoryDerivedFields(story: StoryProject): StoryProject {
 
 export function buildContinuityReport(story: StoryProject): {
   issues: string[];
+  warnings: string[];
   character_episode_map: Record<string, string[]>;
 } {
   const issues: string[] = [];
+  const warnings: string[] = [];
   const characterIds = new Set(story.characters.map((c) => c.id));
   const episodeIds = new Set(story.episodes.map((e) => e.id));
   const worldEventIds = new Set(story.story_bible.important_events.map((w) => w.id));
@@ -687,7 +697,100 @@ export function buildContinuityReport(story: StoryProject): {
     }
   }
 
-  return { issues, character_episode_map: characterEpisodeMap };
+  for (const ch of story.characters) {
+    const appearedCount = (characterEpisodeMap[ch.id] ?? []).length;
+    if (appearedCount >= 2 && !ch.visual_appearance?.trim()) {
+      warnings.push(
+        `Recurring character "${ch.name}" appears in ${appearedCount} episodes without a visual_appearance note for consistent scene styling.`,
+      );
+    }
+  }
+
+  return { issues, warnings, character_episode_map: characterEpisodeMap };
+}
+
+export function buildStoryUniverseContext(
+  story: StoryProject,
+  episodeId: string | null = null,
+): StoryUniverseContext {
+  const episode = episodeId
+    ? story.episodes.find((e) => e.id === episodeId) ?? null
+    : story.episodes[0] ?? null;
+  const previousEpisode = episode?.previous_episode_id
+    ? story.episodes.find((e) => e.id === episode.previous_episode_id) ?? null
+    : episode
+      ? story.episodes
+          .filter((e) => e.episode_number < episode.episode_number)
+          .sort((a, b) => b.episode_number - a.episode_number)[0] ?? null
+      : null;
+
+  const charNameById = new Map(story.characters.map((c) => [c.id, c.name]));
+  const docRefs = story.research_integration.factual_claims
+    .filter((c) => c.verification_status === 'source_linked_requires_human_review')
+    .flatMap((c) => c.reference_ids)
+    .filter((v, i, a) => a.indexOf(v) === i);
+
+  return {
+    story_id: story.id,
+    title: story.title,
+    description: story.description,
+    genre: story.genre,
+    classification: story.classification,
+    structure_type: story.structure_type,
+    setting: story.story_bible.setting,
+    world_description: story.story_bible.world_description,
+    rules_and_constraints: story.story_bible.rules_and_constraints,
+    themes: story.story_bible.themes,
+    characters: story.characters.map((c) => ({
+      id: c.id,
+      name: c.name,
+      description: c.description,
+      visual_appearance: c.visual_appearance ?? '',
+      personality_traits: c.personality_traits,
+      motivations: c.motivations,
+      goals: c.goals,
+      history: c.history,
+      relationships: c.relationships.map((r) => ({
+        target_name: charNameById.get(r.target_character_id) ?? r.target_character_id,
+        relation_type: r.relation_type,
+        description: r.description,
+      })),
+      development_notes: c.development_over_time.map((d) => d.note),
+      is_fictionalized: c.is_fictionalized,
+    })),
+    episode: episode
+      ? {
+          id: episode.id,
+          episode_number: episode.episode_number,
+          title: episode.title,
+          summary: episode.summary,
+          unresolved_plot_points: episode.unresolved_plot_points,
+        }
+      : null,
+    previous_episode: previousEpisode
+      ? {
+          id: previousEpisode.id,
+          episode_number: previousEpisode.episode_number,
+          title: previousEpisode.title,
+          summary: previousEpisode.summary,
+          unresolved_plot_points: previousEpisode.unresolved_plot_points,
+        }
+      : null,
+    brief: {
+      premise: story.brief.premise,
+      opening_hook: story.brief.opening_hook,
+      central_conflict: story.brief.central_conflict,
+      stakes: story.brief.stakes,
+      escalation: story.brief.escalation,
+      major_revelations_or_twists: story.brief.major_revelations_or_twists,
+      ending_and_payoff: story.brief.ending_and_payoff,
+      unresolved_questions_or_cliffhangers: story.brief.unresolved_questions_or_cliffhangers,
+    },
+    linked_source_refs: docRefs,
+    linked_claim_texts: story.research_integration.factual_claims
+      .filter((c) => c.claim_category === 'documented_fact' && c.verification_status === 'source_linked_requires_human_review')
+      .map((c) => c.claim_text),
+  };
 }
 
 export async function listStoryProjects(filters?: {
@@ -1087,6 +1190,7 @@ export async function addOrUpdateCharacter(
           id: `char-${randomUUID()}`,
           name,
           description: '',
+          visual_appearance: '',
           personality_traits: [],
           motivations: [],
           goals: [],
@@ -1102,6 +1206,9 @@ export async function addOrUpdateCharacter(
 
   if (name) base.name = name;
   if (input.description !== undefined) base.description = cleanString(input.description, 1500);
+  if (input.visual_appearance !== undefined) {
+    base.visual_appearance = cleanString(input.visual_appearance, 600);
+  }
   if (input.personality_traits !== undefined) {
     base.personality_traits = cleanStringArray(input.personality_traits, 20, 80);
   }

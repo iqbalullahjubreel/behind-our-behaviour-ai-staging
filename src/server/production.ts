@@ -1,4 +1,10 @@
 import { randomUUID } from 'node:crypto';
+import {
+  CreativeControls,
+  StoryPacing,
+  StorytellingStyle,
+  generateNarrativeScriptWithProvider,
+} from './creativeEngine.js';
 import { logEvent } from './logger.js';
 import {
   AspectRatio,
@@ -7,7 +13,6 @@ import {
   WatermarkPosition,
   buildFfmpegRecipe,
   buildSubtitles,
-  generateStoryboardSvg,
   getDimensionsForAspectRatio,
   getGenrePalette,
   getPresetForGenre,
@@ -16,11 +21,35 @@ import {
   renderMp4Video,
   writeStoryboardSvgFile,
 } from './media.js';
+import {
+  DEFAULT_VOICE_SETTINGS,
+  NarrationStatus,
+  VoiceSettings,
+  synthesizeProductionNarration,
+} from './narration.js';
 import { detectMediaToolchain } from './providers.js';
-import { StoryClassification, StoryProject, buildContinuityReport, getStoryProject } from './stories.js';
+import {
+  SceneCharacterAppearance,
+  VisualAssetSource,
+  getVisualAsset,
+  readVisualAssetBuffer,
+  resetVisualAssetLibraryForTests,
+  resolveImageProvider,
+  saveVisualAssetToLibrary,
+} from './visualAssets.js';
+import {
+  StoryClassification,
+  StoryProject,
+  buildContinuityReport,
+  buildStoryUniverseContext,
+  getStoryProject,
+} from './stories.js';
 
 export type ApprovalStatus = 'pending' | 'approved' | 'rejected' | 'invalidated';
+export type ApprovalScope = 'storyboard_preview' | 'completed_production';
 export type QcOverallStatus = 'pass' | 'pass_with_warnings' | 'fail';
+export type ProductionStageState = 'draft_script' | 'storyboard_preview' | 'completed_narrated_video';
+export type ReadinessStatus = 'production_ready' | 'preview_only' | 'blocked';
 
 export interface ProductionActor {
   userId: string;
@@ -41,6 +70,9 @@ export interface ScriptScene {
   location: string;
   camera_direction: string;
   mood: string;
+  emotional_beat?: string;
+  curiosity_loop?: string;
+  narration_direction?: string;
   narration: string;
   dialogue: DialogueLine[];
   caption_text: string;
@@ -58,10 +90,16 @@ export interface ProductionScript {
   twist_or_revelation: string;
   ending_payoff: string;
   cliffhanger_or_cta: string;
+  follow_up_opportunity?: string;
+  emotional_progression?: string[];
   scenes: ScriptScene[];
   word_count: number;
   estimated_duration_seconds: number;
   provider: string;
+  provider_name?: string;
+  is_ai_generated?: boolean;
+  fallback_used?: boolean;
+  generation_note?: string;
   generated_at: string;
   updated_at: string;
 }
@@ -80,6 +118,7 @@ export interface AudioCueItem {
 export interface AudioProduction {
   revision: number;
   narrator_voice: string;
+  voice_settings?: VoiceSettings;
   character_voices: Record<string, string>;
   bgm_preset: BgmPreset;
   bgm_volume: number;
@@ -90,8 +129,17 @@ export interface AudioProduction {
   ambient_wav_ready: boolean;
   ambient_wav_bytes: number;
   ambient_error: string | null;
-  voiceover_status: 'mock_cue_sheet_awaiting_tts';
-  is_simulated_voice: true;
+  narration_status: NarrationStatus;
+  narration_audio_ready: boolean;
+  narration_audio_bytes: number;
+  narration_audio_file: string | null;
+  narration_mime_type: string | null;
+  narration_duration_seconds: number;
+  narration_provider_id: string | null;
+  narration_error: string | null;
+  is_actual_narration: boolean;
+  voiceover_status: 'mock_cue_sheet_awaiting_tts' | 'synthesized_tts_ready' | 'tts_error';
+  is_simulated_voice: boolean;
   provider: string;
   generated_at: string;
 }
@@ -108,9 +156,14 @@ export interface VisualStoryboardFrame {
   accent_color: string;
   bg_start: string;
   bg_end: string;
+  character_ids?: string[];
+  character_appearance_snapshot?: string;
+  asset_id?: string | null;
+  asset_source?: VisualAssetSource;
+  mime_type?: 'image/svg+xml' | 'image/png';
   svg_ready: boolean;
-  asset_kind: 'svg_storyboard_preview';
-  is_ai_generated: false;
+  asset_kind: 'svg_storyboard_preview' | 'ai_scene_image';
+  is_ai_generated: boolean;
 }
 
 export interface VisualProduction {
@@ -119,7 +172,7 @@ export interface VisualProduction {
   aspect_ratio: AspectRatio;
   palette: { bgStart: string; bgEnd: string; accent: string; text: string };
   frames: VisualStoryboardFrame[];
-  is_ai_generated: false;
+  is_ai_generated: boolean;
   provider: string;
   generated_at: string;
 }
@@ -140,15 +193,18 @@ export interface RenderArtifact {
   mp4_artifact_ready: boolean;
   mp4_size_bytes: number;
   mp4_duration_seconds: number;
-  render_kind: 'storyboard_preview_mp4' | 'package_only';
+  render_kind: 'storyboard_preview_mp4' | 'completed_narrated_mp4' | 'package_only';
   visual_assembly_mode: VisualAssemblyMode;
   scene_frames_assembled: number;
   subtitles_burned_in: boolean;
+  narration_mixed_in: boolean;
+  verified_mp4: boolean;
+  transition_style: 'cut' | 'fade';
   is_ai_generated_video: false;
   resolution: string;
   fps: number;
   codec: string;
-  voiceover_track_status: 'placeholder_ambient_only_no_tts';
+  voiceover_track_status: 'placeholder_ambient_only_no_tts' | 'narrated_tts_track' | 'narrated_with_ambient_bed';
   subtitles_generated: boolean;
   subtitle_cue_count: number;
   max_subtitle_cps: number;
@@ -189,8 +245,17 @@ export interface ApprovalHistoryEntry {
   timestamp: string;
 }
 
+export interface ProductionReadinessReport {
+  is_production_ready: boolean;
+  readiness_status: ReadinessStatus;
+  blockers: string[];
+  warnings: string[];
+  checked_at: string;
+}
+
 export interface ProductionApproval {
   status: ApprovalStatus;
+  approval_scope: ApprovalScope | null;
   approved_script_revision: number | null;
   approved_render_id: string | null;
   approved_by: ProductionActor | null;
@@ -211,13 +276,16 @@ export interface ProductionPackage {
   story_content_revision: number;
   aspect_ratio: AspectRatio;
   target_duration_seconds: number;
+  production_stage_state: ProductionStageState;
   disclosure_label: string;
   disclosure_text: string;
+  creative_controls?: Partial<CreativeControls>;
   script: ProductionScript;
   audio: AudioProduction | null;
   visuals: VisualProduction | null;
   render: RenderArtifact;
   qc: QcReport | null;
+  production_readiness: ProductionReadinessReport;
   approval: ProductionApproval;
   created_by: ProductionActor | null;
   created_at: string;
@@ -513,6 +581,13 @@ export async function createProductionFromStory(
     aspectRatio?: AspectRatio;
     watermarkText?: string;
     watermarkPosition?: WatermarkPosition;
+    tone?: string;
+    pacing?: StoryPacing;
+    style?: StorytellingStyle;
+    audience?: string;
+    includeDialogue?: boolean;
+    targetDurationSeconds?: number;
+    providerPreference?: 'auto' | 'local' | 'openai_compatible';
     actor?: ProductionActor | null;
   },
 ): Promise<ProductionPackage> {
@@ -545,9 +620,67 @@ export async function createProductionFromStory(
     throw new ProductionError(`Episode "${episodeId}" does not exist in story "${storyId}".`, 400);
   }
 
+  const controls: CreativeControls = {
+    genre: story.genre,
+    tone: cleanStr(options?.tone, 40) || 'tense',
+    pacing:
+      options?.pacing && ['slow-burn', 'balanced', 'fast-hook'].includes(options.pacing)
+        ? options.pacing
+        : 'balanced',
+    audience: cleanStr(options?.audience, 120) || story.intended_audience || 'Short-form drama & thriller viewers',
+    style:
+      options?.style &&
+      ['faceless-thriller', 'intimate-drama', 'investigative-doc', 'campfire-suspense', 'twist-noir'].includes(
+        options.style,
+      )
+        ? options.style
+        : story.classification === 'documented_real'
+          ? 'investigative-doc'
+          : 'faceless-thriller',
+    targetDurationSeconds: Math.max(
+      15,
+      Math.min(180, Math.round(Number(options?.targetDurationSeconds) || story.target_duration_seconds || 45)),
+    ),
+    aspectRatio,
+    includeDialogue: options?.includeDialogue !== false,
+    classification: story.classification,
+  };
+
   const now = new Date().toISOString();
   const disclosure = getDisclosureForClassification(story.classification);
-  const script = buildDeterministicScript(story, episodeId);
+  const universe = buildStoryUniverseContext(story, episodeId);
+  const generated = await generateNarrativeScriptWithProvider({
+    universe,
+    controls,
+    providerPreference: options?.providerPreference ?? 'auto',
+    allowFallbackOnError: true,
+  });
+
+  const allText = generated.scenes
+    .map((s) => `${s.narration} ${s.dialogue.map((d) => d.line).join(' ')}`)
+    .join(' ');
+  const script: ProductionScript = {
+    revision: 1,
+    title: generated.title,
+    hook: generated.hook,
+    opening_beat: generated.opening_beat,
+    twist_or_revelation: generated.twist_or_revelation,
+    ending_payoff: generated.ending_payoff,
+    cliffhanger_or_cta: generated.cliffhanger_or_cta,
+    follow_up_opportunity: generated.follow_up_opportunity,
+    emotional_progression: generated.emotional_progression,
+    scenes: generated.scenes,
+    word_count: countWords(allText),
+    estimated_duration_seconds: generated.scenes.reduce((sum, s) => sum + s.duration_seconds, 0),
+    provider: generated.provider_id,
+    provider_name: generated.provider_name,
+    is_ai_generated: generated.is_ai_generated,
+    fallback_used: generated.fallback_used,
+    generation_note: generated.generation_note,
+    generated_at: now,
+    updated_at: now,
+  };
+
   const subs = buildSubtitles(script.scenes);
   const dims = getDimensionsForAspectRatio(aspectRatio, true);
 
@@ -561,8 +694,10 @@ export async function createProductionFromStory(
     story_content_revision: story.content_revision,
     aspect_ratio: aspectRatio,
     target_duration_seconds: script.estimated_duration_seconds,
+    production_stage_state: 'draft_script',
     disclosure_label: disclosure.label,
     disclosure_text: disclosure.text,
+    creative_controls: controls,
     script,
     audio: null,
     visuals: null,
@@ -581,6 +716,9 @@ export async function createProductionFromStory(
       visual_assembly_mode: 'none',
       scene_frames_assembled: 0,
       subtitles_burned_in: false,
+      narration_mixed_in: false,
+      verified_mp4: false,
+      transition_style: 'cut',
       is_ai_generated_video: false,
       resolution: `${dims.width}x${dims.height}`,
       fps: 15,
@@ -609,8 +747,16 @@ export async function createProductionFromStory(
       rendered_at: null,
     },
     qc: null,
+    production_readiness: {
+      is_production_ready: false,
+      readiness_status: 'blocked',
+      blockers: ['Visuals, narration audio, rendered video, and QC are not yet complete.'],
+      warnings: [],
+      checked_at: now,
+    },
     approval: {
       status: 'pending',
+      approval_scope: null,
       approved_script_revision: null,
       approved_render_id: null,
       approved_by: null,
@@ -628,7 +774,7 @@ export async function createProductionFromStory(
   productionsById.set(prod.id, structuredClone(prod));
   logEvent({
     category: 'script',
-    message: `Generated script production package for "${story.title}" (story rev v${story.content_revision}, ${script.scenes.length} scenes).`,
+    message: `Generated script package for "${story.title}" via ${script.provider_name} (${script.is_ai_generated ? 'AI LLM' : 'local deterministic'}, ${script.scenes.length} scenes).`,
     storyId: story.id,
     productionId: prod.id,
     actor: options?.actor ?? null,
@@ -817,6 +963,7 @@ export async function generateAudioProduction(
   prod.audio = {
     revision: (prod.audio?.revision ?? 0) + 1,
     narrator_voice: narratorVoice,
+    voice_settings: prod.audio?.voice_settings ?? { ...DEFAULT_VOICE_SETTINGS },
     character_voices: Object.fromEntries(
       cueSheet.filter((c) => c.speaker !== 'Narrator').map((c) => [c.speaker, c.voice_profile]),
     ),
@@ -829,9 +976,24 @@ export async function generateAudioProduction(
     ambient_wav_ready: wavResult.ok,
     ambient_wav_bytes: wavResult.ok ? wavResult.bytes : 0,
     ambient_error: wavResult.ok ? null : wavResult.error,
-    voiceover_status: 'mock_cue_sheet_awaiting_tts',
-    is_simulated_voice: true,
-    provider: 'mock-voice-adapter+ffmpeg-ambient-wav',
+    narration_status: prod.audio?.narration_status ?? 'unavailable',
+    narration_audio_ready: prod.audio?.narration_audio_ready ?? false,
+    narration_audio_bytes: prod.audio?.narration_audio_bytes ?? 0,
+    narration_audio_file: prod.audio?.narration_audio_file ?? null,
+    narration_mime_type: prod.audio?.narration_mime_type ?? null,
+    narration_duration_seconds: prod.audio?.narration_duration_seconds ?? 0,
+    narration_provider_id: prod.audio?.narration_provider_id ?? null,
+    narration_error:
+      prod.audio?.narration_error ??
+      'No TTS narration provider connected yet. Ambient bed is NOT narration.',
+    is_actual_narration: prod.audio?.is_actual_narration ?? false,
+    voiceover_status: prod.audio?.narration_audio_ready
+      ? 'synthesized_tts_ready'
+      : 'mock_cue_sheet_awaiting_tts',
+    is_simulated_voice: !(prod.audio?.narration_audio_ready ?? false),
+    provider: prod.audio?.narration_audio_ready
+      ? `${prod.audio.narration_provider_id}+ffmpeg-ambient-wav`
+      : 'mock-cue-sheet+ffmpeg-ambient-wav',
     generated_at: now,
   };
   prod.render.background_audio_configured = true;
@@ -841,8 +1003,8 @@ export async function generateAudioProduction(
   logEvent({
     category: 'audio',
     message: wavResult.ok
-      ? `Audio cue sheet built (${cueSheet.length} cues, mock TTS) and ambient WAV synthesized (${wavResult.bytes} bytes).`
-      : `Audio cue sheet built (${cueSheet.length} cues, mock TTS); ambient WAV unavailable: ${wavResult.error}`,
+      ? `Audio cue sheet built (${cueSheet.length} cues; narration: ${prod.audio.narration_status}) and ambient WAV synthesized (${wavResult.bytes} bytes).`
+      : `Audio cue sheet built (${cueSheet.length} cues; narration: ${prod.audio.narration_status}); ambient WAV unavailable: ${wavResult.error}`,
     storyId: prod.story_id,
     productionId: prod.id,
     actor: options?.actor ?? null,
@@ -851,11 +1013,122 @@ export async function generateAudioProduction(
   return structuredClone(prod);
 }
 
+/**
+ * Synthesizes real TTS narration per scene using configured provider (ElevenLabs / OpenAI TTS).
+ * Honestly reports unavailable if no TTS provider is connected — never fakes narration with silence or ambient audio.
+ */
+export async function synthesizeProductionNarrationForPackage(
+  productionId: string,
+  options?: {
+    voiceSettings?: Partial<VoiceSettings>;
+    providerPreference?: 'auto' | 'elevenlabs' | 'openai';
+    actor?: ProductionActor | null;
+  },
+): Promise<ProductionPackage> {
+  const prod = productionsById.get(productionId);
+  if (!prod) throw new ProductionError('Production package not found.', 404);
+
+  const segments = prod.script.scenes.map((s) => ({
+    sceneNumber: s.scene_number,
+    text: [s.narration, ...s.dialogue.map((d) => `${d.speaker}: ${d.line}`)].filter(Boolean).join(' '),
+  }));
+
+  const res = await synthesizeProductionNarration({
+    productionId: prod.id,
+    segments,
+    settings: options?.voiceSettings ?? prod.audio?.voice_settings ?? DEFAULT_VOICE_SETTINGS,
+    providerPreference: options?.providerPreference ?? 'auto',
+  });
+
+  if (!prod.audio) {
+    await generateAudioProduction(prod.id, { actor: options?.actor });
+  }
+  const current = productionsById.get(productionId)!;
+  const audio = current.audio!;
+  const now = new Date().toISOString();
+
+  if (!res.ok) {
+    audio.narration_status = res.status;
+    audio.narration_audio_ready = false;
+    audio.narration_audio_bytes = 0;
+    audio.narration_audio_file = null;
+    audio.narration_mime_type = null;
+    audio.narration_duration_seconds = 0;
+    audio.narration_provider_id = res.providerId;
+    audio.narration_error = res.error;
+    audio.is_actual_narration = false;
+    audio.voiceover_status = res.status === 'error' ? 'tts_error' : 'mock_cue_sheet_awaiting_tts';
+    audio.is_simulated_voice = true;
+    audio.voice_settings = res.settings;
+    current.updated_at = now;
+    logEvent({
+      level: res.status === 'error' ? 'error' : 'warn',
+      category: 'audio',
+      message: `Narration synthesis ${res.status}: ${res.error}`,
+      storyId: current.story_id,
+      productionId: current.id,
+      actor: options?.actor ?? null,
+    });
+    await runProductionQC(current.id, options?.actor ?? null);
+    return structuredClone(productionsById.get(productionId)!);
+  }
+
+  // Synchronize scene durations & subtitles to actual measured narration clip durations
+  const timingMap = new Map(res.sceneTimings.map((t) => [t.sceneNumber, t.durationSeconds]));
+  for (const scene of current.script.scenes) {
+    const measured = timingMap.get(scene.scene_number);
+    if (measured && measured >= 1) {
+      scene.duration_seconds = Math.max(1, Math.round(measured * 10) / 10);
+    }
+  }
+  current.script.estimated_duration_seconds = Number(
+    current.script.scenes.reduce((sum, s) => sum + s.duration_seconds, 0).toFixed(2),
+  );
+  const subs = buildSubtitles(current.script.scenes);
+  current.render.srt_content = subs.srt;
+  current.render.vtt_content = subs.vtt;
+  current.render.subtitle_cue_count = subs.cues.length;
+  current.render.max_subtitle_cps = subs.maxCharsPerSecond;
+  current.render.subtitles_generated = subs.cues.length > 0;
+
+  audio.revision += 1;
+  audio.voice_settings = res.settings;
+  audio.narrator_voice = res.voiceUsed;
+  audio.narration_status = 'ready';
+  audio.narration_audio_ready = true;
+  audio.narration_audio_bytes = res.bytes;
+  audio.narration_audio_file = res.fileName;
+  audio.narration_mime_type = res.mimeType;
+  audio.narration_duration_seconds = res.totalDurationSeconds;
+  audio.narration_provider_id = res.providerId;
+  audio.narration_error = null;
+  audio.is_actual_narration = true;
+  audio.voiceover_status = 'synthesized_tts_ready';
+  audio.is_simulated_voice = false;
+  audio.provider = `${res.providerId}+ffmpeg-ambient-wav`;
+  audio.generated_at = now;
+
+  invalidateProductionApproval(current, `Real TTS narration synthesized (${res.providerName}, ${res.totalDurationSeconds}s).`, now);
+  current.updated_at = now;
+
+  logEvent({
+    category: 'audio',
+    message: `Synthesized real narration via ${res.providerName} (voice: ${res.voiceUsed}, ${res.totalDurationSeconds}s, ${res.bytes} bytes). Scene timings & subtitles synchronized.`,
+    storyId: current.story_id,
+    productionId: current.id,
+    actor: options?.actor ?? null,
+  });
+
+  await runProductionQC(current.id, options?.actor ?? null);
+  return structuredClone(productionsById.get(productionId)!);
+}
+
 export async function generateVisualStoryboards(
   productionId: string,
   options?: {
     aspectRatio?: AspectRatio;
     stylePreset?: string;
+    providerPreference?: 'auto' | 'local' | 'api';
     actor?: ProductionActor | null;
   },
 ): Promise<ProductionPackage> {
@@ -866,29 +1139,78 @@ export async function generateVisualStoryboards(
     options?.aspectRatio && VALID_ASPECT_RATIOS.has(options.aspectRatio)
       ? options.aspectRatio
       : prod.aspect_ratio;
-  const stylePreset = cleanStr(options?.stylePreset, 80) || `${prod.story_genre}-cinematic-storyboard`;
+  const stylePreset = cleanStr(options?.stylePreset, 80) || `${prod.story_genre}-faceless-illustration`;
   const palette = getGenrePalette(prod.story_genre);
 
+  let storyChars: SceneCharacterAppearance[] = [];
+  try {
+    const story = await getStoryProject(prod.story_id);
+    storyChars = story.characters.map((c) => ({
+      id: c.id,
+      name: c.name,
+      visual_appearance: c.visual_appearance ?? '',
+    }));
+  } catch {
+    storyChars = [];
+  }
+  const charById = new Map(storyChars.map((c) => [c.id, c]));
+  const provider = resolveImageProvider(options?.providerPreference ?? 'auto');
+
   const frames: VisualStoryboardFrame[] = [];
+  let anyAiGenerated = false;
+  let usedProviderId = provider.id;
+
   for (const scene of prod.script.scenes) {
-    const svg = generateStoryboardSvg({
+    const sceneChars = scene.character_ids
+      .map((cid) => charById.get(cid))
+      .filter((c): c is SceneCharacterAppearance => Boolean(c));
+    const genInput = {
+      prompt: scene.visual_prompt,
+      aspectRatio,
+      genre: prod.story_genre,
+      mood: scene.mood,
+      location: scene.location,
+      storyTitle: prod.story_title,
       sceneNumber: scene.scene_number,
       totalScenes: prod.script.scenes.length,
-      storyTitle: prod.story_title,
-      genre: prod.story_genre,
-      location: scene.location,
-      cameraDirection: scene.camera_direction,
-      mood: scene.mood,
       captionText: scene.caption_text,
-      visualPrompt: scene.visual_prompt,
+      cameraDirection: scene.camera_direction,
       disclosureLabel: prod.disclosure_label,
       watermarkText: prod.render.watermark.text,
+      characters: sceneChars,
+      includeWatermark: true,
+      includeCaptionBox: true,
+    };
+
+    const result = await provider.generate(genInput);
+    if (result.isAiGenerated) anyAiGenerated = true;
+    usedProviderId = result.providerId;
+
+    const asset = await saveVisualAssetToLibrary({
+      storyId: prod.story_id,
+      productionId: prod.id,
+      sceneNumber: scene.scene_number,
+      title: `${prod.story_title} — Scene ${scene.scene_number}`,
+      description: scene.visual_prompt,
+      mood: scene.mood,
+      location: scene.location,
       aspectRatio,
+      characters: sceneChars,
+      result,
     });
-    await writeStoryboardSvgFile(prod.id, scene.scene_number, svg);
+
+    if (result.mimeType === 'image/svg+xml') {
+      await writeStoryboardSvgFile(prod.id, scene.scene_number, result.buffer.toString('utf8'));
+    }
+
     frames.push({
       scene_number: scene.scene_number,
-      shot_type: scene.scene_number === 1 ? 'close-up-hook' : scene.scene_number === prod.script.scenes.length ? 'outro-endcard' : 'narrative-medium',
+      shot_type:
+        scene.scene_number === 1
+          ? 'close-up-hook'
+          : scene.scene_number === prod.script.scenes.length
+            ? 'outro-endcard'
+            : 'narrative-medium',
       aspect_ratio: aspectRatio,
       mood: scene.mood,
       visual_prompt: scene.visual_prompt,
@@ -898,9 +1220,14 @@ export async function generateVisualStoryboards(
       accent_color: palette.accent,
       bg_start: palette.bgStart,
       bg_end: palette.bgEnd,
-      svg_ready: true,
-      asset_kind: 'svg_storyboard_preview',
-      is_ai_generated: false,
+      character_ids: sceneChars.map((c) => c.id),
+      character_appearance_snapshot: asset.character_appearance_snapshot,
+      asset_id: asset.id,
+      asset_source: asset.asset_source,
+      mime_type: asset.mime_type,
+      svg_ready: result.mimeType === 'image/svg+xml' || result.mimeType === 'image/png',
+      asset_kind: result.isAiGenerated ? 'ai_scene_image' : 'svg_storyboard_preview',
+      is_ai_generated: result.isAiGenerated,
     });
   }
 
@@ -917,21 +1244,73 @@ export async function generateVisualStoryboards(
       text: palette.text,
     },
     frames,
-    is_ai_generated: false,
-    provider: 'local-svg-storyboard-generator',
+    is_ai_generated: anyAiGenerated,
+    provider: usedProviderId,
     generated_at: now,
   };
-  invalidateProductionApproval(prod, `Visual storyboards regenerated (v${prod.visuals.revision}).`, now);
+  if (prod.production_stage_state === 'draft_script') {
+    prod.production_stage_state = 'storyboard_preview';
+  }
+  invalidateProductionApproval(prod, `Visual scenes regenerated (v${prod.visuals.revision}).`, now);
   prod.updated_at = now;
 
   logEvent({
     category: 'visual',
-    message: `Generated ${frames.length} SVG storyboard preview frames (${aspectRatio}, ${stylePreset}).`,
+    message: `Generated ${frames.length} scene visual(s) via ${usedProviderId} (${aspectRatio}, ${anyAiGenerated ? 'AI-generated PNG' : 'local illustrated SVG — NOT AI images'}).`,
     storyId: prod.story_id,
     productionId: prod.id,
     actor: options?.actor ?? null,
   });
   return structuredClone(prod);
+}
+
+export async function assignLibraryAssetToScene(
+  productionId: string,
+  sceneNumber: number,
+  assetId: string,
+  actor?: ProductionActor | null,
+): Promise<ProductionPackage> {
+  const prod = productionsById.get(productionId);
+  if (!prod) throw new ProductionError('Production package not found.', 404);
+  if (!prod.visuals) {
+    throw new ProductionError('Generate visuals before assigning library assets to a scene.', 400);
+  }
+  const asset = getVisualAsset(assetId);
+  if (!asset) throw new ProductionError('Visual asset not found in library.', 404);
+
+  const frame = prod.visuals.frames.find((f) => f.scene_number === sceneNumber);
+  if (!frame) throw new ProductionError(`Scene ${sceneNumber} not found in production visuals.`, 404);
+
+  const loaded = await readVisualAssetBuffer(assetId);
+  if (!loaded) throw new ProductionError('Visual asset file is missing or unreadable.', 404);
+
+  frame.asset_id = asset.id;
+  frame.asset_source = asset.asset_source;
+  frame.mime_type = asset.mime_type;
+  frame.is_ai_generated = asset.is_ai_generated;
+  frame.asset_kind = asset.is_ai_generated ? 'ai_scene_image' : 'svg_storyboard_preview';
+  frame.character_appearance_snapshot = asset.character_appearance_snapshot;
+  frame.svg_ready = true;
+
+  if (loaded.asset.mime_type === 'image/svg+xml') {
+    await writeStoryboardSvgFile(prod.id, sceneNumber, loaded.buffer.toString('utf8'));
+  }
+
+  const now = new Date().toISOString();
+  prod.visuals.revision += 1;
+  prod.visuals.is_ai_generated = prod.visuals.frames.some((f) => f.is_ai_generated);
+  invalidateProductionApproval(prod, `Scene ${sceneNumber} reassigned to asset ${asset.id}.`, now);
+  prod.updated_at = now;
+
+  logEvent({
+    category: 'visual',
+    message: `Assigned reusable library asset "${asset.title}" (${asset.asset_source}) to scene ${sceneNumber}.`,
+    storyId: prod.story_id,
+    productionId: prod.id,
+    actor: actor ?? null,
+  });
+  await runProductionQC(prod.id, actor ?? null);
+  return structuredClone(productionsById.get(prod.id)!);
 }
 
 export async function renderProductionVideo(
@@ -942,6 +1321,7 @@ export async function renderProductionVideo(
     watermarkOpacity?: number;
     watermarkEnabled?: boolean;
     aspectRatio?: AspectRatio;
+    transition?: 'cut' | 'fade';
     actor?: ProductionActor | null;
   },
 ): Promise<ProductionPackage> {
@@ -968,6 +1348,7 @@ export async function renderProductionVideo(
     typeof options?.watermarkEnabled === 'boolean'
       ? options.watermarkEnabled
       : prod.render.watermark.enabled;
+  const transition: 'cut' | 'fade' = options?.transition === 'fade' ? 'fade' : 'cut';
 
   const subs = buildSubtitles(prod.script.scenes);
   const bgmPreset = prod.audio?.bgm_preset ?? getPresetForGenre(prod.story_genre);
@@ -981,11 +1362,45 @@ export async function renderProductionVideo(
   let visualAssemblyMode: VisualAssemblyMode = 'none';
   let sceneFramesAssembled = 0;
   let subtitlesBurnedIn = false;
+  let narrationMixedIn = false;
+  let verifiedMp4 = false;
   let errorMessage: string | null = null;
   let status: RenderArtifact['status'] = 'package_only';
   let encodingMode: RenderArtifact['encoding_mode'] = 'local_package_only';
 
   if (toolchain.ffmpegAvailable) {
+    // Load real per-scene visual assets (PNG or layered SVG illustration)
+    const sceneInputs = await Promise.all(
+      prod.script.scenes.map(async (s) => {
+        const frame = prod.visuals?.frames.find((f) => f.scene_number === s.scene_number);
+        let svgMarkup: string | undefined;
+        let pngBuffer: Buffer | undefined;
+        if (frame?.asset_id) {
+          const loaded = await readVisualAssetBuffer(frame.asset_id);
+          if (loaded) {
+            if (loaded.asset.mime_type === 'image/png') {
+              pngBuffer = loaded.buffer;
+            } else {
+              svgMarkup = loaded.buffer.toString('utf8');
+            }
+          }
+        }
+        return {
+          sceneNumber: s.scene_number,
+          title: s.title,
+          durationSeconds: s.duration_seconds,
+          location: s.location,
+          cameraDirection: s.camera_direction,
+          mood: s.mood,
+          captionText: s.caption_text,
+          visualPrompt: s.visual_prompt,
+          svgMarkup,
+          pngBuffer,
+        };
+      }),
+    );
+
+    const hasRealNarration = Boolean(prod.audio?.narration_audio_ready && prod.audio?.narration_audio_file);
     const result = await renderMp4Video({
       productionId: prod.id,
       storyTitle: prod.story_title,
@@ -999,16 +1414,10 @@ export async function renderProductionVideo(
       watermarkOpacity: watermarkEnabled ? watermarkOpacity : 0,
       bgmPreset,
       bgmVolume,
-      scenes: prod.script.scenes.map((s) => ({
-        sceneNumber: s.scene_number,
-        title: s.title,
-        durationSeconds: s.duration_seconds,
-        location: s.location,
-        cameraDirection: s.camera_direction,
-        mood: s.mood,
-        captionText: s.caption_text,
-        visualPrompt: s.visual_prompt,
-      })),
+      narrationAudioFileName: hasRealNarration ? prod.audio!.narration_audio_file : null,
+      includeAmbientBed: true,
+      transition,
+      scenes: sceneInputs,
     });
     if (result.ok) {
       videoGenerated = true;
@@ -1017,6 +1426,8 @@ export async function renderProductionVideo(
       visualAssemblyMode = result.visualAssemblyMode;
       sceneFramesAssembled = result.sceneFramesAssembled;
       subtitlesBurnedIn = result.subtitlesBurnedIn;
+      narrationMixedIn = result.narrationMixedIn;
+      verifiedMp4 = result.verifiedMp4;
       status = 'rendered';
       encodingMode = 'ffmpeg_local_mp4';
     } else {
@@ -1026,7 +1437,12 @@ export async function renderProductionVideo(
   }
 
   const now = new Date().toISOString();
+  const isNarratedComplete = Boolean(videoGenerated && narrationMixedIn && verifiedMp4);
   prod.aspect_ratio = aspectRatio;
+  prod.production_stage_state = isNarratedComplete
+    ? 'completed_narrated_video'
+    : 'storyboard_preview';
+
   prod.render = {
     id: `rnd-${randomUUID()}`,
     revision: prod.render.revision + 1,
@@ -1036,15 +1452,24 @@ export async function renderProductionVideo(
     mp4_artifact_ready: videoGenerated,
     mp4_size_bytes: mp4Bytes,
     mp4_duration_seconds: mp4Duration,
-    render_kind: videoGenerated ? 'storyboard_preview_mp4' : 'package_only',
+    render_kind: isNarratedComplete
+      ? 'completed_narrated_mp4'
+      : videoGenerated
+        ? 'storyboard_preview_mp4'
+        : 'package_only',
     visual_assembly_mode: visualAssemblyMode,
     scene_frames_assembled: sceneFramesAssembled,
     subtitles_burned_in: subtitlesBurnedIn,
+    narration_mixed_in: narrationMixedIn,
+    verified_mp4: verifiedMp4,
+    transition_style: transition,
     is_ai_generated_video: false,
     resolution: `${dims.width}x${dims.height}`,
     fps: 15,
     codec: 'H.264 / AAC',
-    voiceover_track_status: 'placeholder_ambient_only_no_tts',
+    voiceover_track_status: narrationMixedIn
+      ? 'narrated_with_ambient_bed'
+      : 'placeholder_ambient_only_no_tts',
     subtitles_generated: subs.cues.length > 0,
     subtitle_cue_count: subs.cues.length,
     max_subtitle_cps: subs.maxCharsPerSecond,
@@ -1074,17 +1499,16 @@ export async function renderProductionVideo(
   logEvent({
     level: status === 'failed' ? 'error' : 'info',
     category: 'render',
-    message: videoGenerated
-      ? visualAssemblyMode === 'scene_svg_sequence'
-        ? `Rendered scene-assembled storyboard preview MP4 (${sceneFramesAssembled} SVG scenes, ${mp4Bytes} bytes, ${mp4Duration}s, ${dims.width}x${dims.height}; ambient audio only, no TTS or AI footage).`
-        : `Rendered placeholder-card storyboard preview MP4 (${mp4Bytes} bytes, ${mp4Duration}s, ${dims.width}x${dims.height}; librsvg unavailable for scene assembly, ambient audio only).`
-      : `Render package created without MP4 (mode: ${encodingMode}${errorMessage ? `, error: ${errorMessage}` : ', FFmpeg unavailable'}).`,
+    message: isNarratedComplete
+      ? `Composed completed narrated MP4 (${sceneFramesAssembled} scenes, narration mixed, ${mp4Bytes} bytes, ${mp4Duration}s, ${dims.width}x${dims.height}).`
+      : videoGenerated
+        ? `Rendered storyboard preview MP4 (${sceneFramesAssembled} scenes, ${mp4Bytes} bytes, ${mp4Duration}s, ${dims.width}x${dims.height}; ambient audio only, NO TTS narration).`
+        : `Render package created without MP4 (mode: ${encodingMode}${errorMessage ? `, error: ${errorMessage}` : ', FFmpeg unavailable'}).`,
     storyId: prod.story_id,
     productionId: prod.id,
     actor: options?.actor ?? null,
   });
 
-  // Automatically execute QC after render
   await runProductionQC(prod.id, options?.actor ?? null);
   return structuredClone(productionsById.get(prod.id)!);
 }
@@ -1242,17 +1666,19 @@ export async function runProductionQC(
       : 'Brand watermark is currently disabled.',
   });
 
-  // 10. Story continuity
-  const continuity = story ? buildContinuityReport(story) : { issues: ['Story missing'] };
+  // 10. Story continuity & character appearance warnings
+  const continuity = story ? buildContinuityReport(story) : { issues: ['Story missing'], warnings: [] };
   checks.push({
     id: 'continuity_clean',
     label: 'Character & episode continuity',
-    status: continuity.issues.length > 0 ? 'fail' : 'pass',
+    status: continuity.issues.length > 0 ? 'fail' : continuity.warnings.length > 0 ? 'warn' : 'pass',
     blocking: continuity.issues.length > 0,
     message:
       continuity.issues.length > 0
         ? `Continuity issues: ${continuity.issues.join(' ')}`
-        : 'No character or episode continuity issues detected.',
+        : continuity.warnings.length > 0
+          ? continuity.warnings.join(' ')
+          : 'No character or episode continuity issues detected.',
   });
 
   const blockingFailures = checks.filter((c) => c.status === 'fail' && c.blocking).map((c) => c.message);
@@ -1265,6 +1691,29 @@ export async function runProductionQC(
   const overallStatus: QcOverallStatus =
     blockingFailures.length > 0 ? 'fail' : warnings.length > 0 ? 'pass_with_warnings' : 'pass';
 
+  // Strict completed-production readiness checklist (separate from storyboard preview!)
+  const readinessBlockers: string[] = [...blockingFailures];
+  const readinessWarnings: string[] = [];
+  if (!prod.audio?.narration_audio_ready || !prod.audio?.is_actual_narration) {
+    readinessBlockers.push(
+      'Missing actual narration audio (no real TTS voiceover synthesized). Ambient bed is NOT narration.',
+    );
+  } else if (prod.audio.narration_duration_seconds < 2) {
+    readinessBlockers.push('Narration audio is excessively short (< 2 seconds).');
+  }
+  if (!prod.render.mp4_artifact_ready || !prod.render.verified_mp4) {
+    readinessBlockers.push('No verified composed MP4 video artifact is ready.');
+  } else if (!prod.render.narration_mixed_in) {
+    readinessBlockers.push('Rendered MP4 does not yet contain the synthesized narration audio track.');
+  }
+  if (!allFrames) {
+    readinessBlockers.push('Scene visuals do not cover all scenes in the script.');
+  } else if (!prod.visuals?.is_ai_generated) {
+    readinessWarnings.push(
+      'Scene visuals use local SVG illustrations (no external AI image-generation provider connected).',
+    );
+  }
+
   const now = new Date().toISOString();
   prod.qc = {
     overall_status: overallStatus,
@@ -1274,12 +1723,30 @@ export async function runProductionQC(
     warnings,
     checked_at: now,
   };
+  prod.production_readiness = {
+    is_production_ready: readinessBlockers.length === 0,
+    readiness_status:
+      readinessBlockers.length === 0
+        ? 'production_ready'
+        : blockingFailures.length === 0 && prod.render.mp4_artifact_ready
+          ? 'preview_only'
+          : 'blocked',
+    blockers: readinessBlockers,
+    warnings: readinessWarnings,
+    checked_at: now,
+  };
+  prod.production_stage_state =
+    readinessBlockers.length === 0
+      ? 'completed_narrated_video'
+      : prod.visuals || prod.render.mp4_artifact_ready
+        ? 'storyboard_preview'
+        : 'draft_script';
   prod.updated_at = now;
 
   logEvent({
     level: blockingFailures.length > 0 ? 'warn' : 'info',
     category: 'qc',
-    message: `QC ${overallStatus.toUpperCase()} (${score}/100): ${blockingFailures.length} blocking failure(s), ${warnings.length} warning(s).`,
+    message: `QC ${overallStatus.toUpperCase()} (${score}/100) | Readiness: ${prod.production_readiness.readiness_status} (${readinessBlockers.length} production blocker(s)).`,
     storyId: prod.story_id,
     productionId: prod.id,
     actor: actor ?? null,
@@ -1291,6 +1758,7 @@ export async function reviewProductionApproval(
   productionId: string,
   input: {
     status: unknown;
+    scope?: unknown;
     notes?: unknown;
     actor: ProductionActor;
     canApprove: boolean;
@@ -1309,6 +1777,8 @@ export async function reviewProductionApproval(
   if (nextStatus !== 'approved' && nextStatus !== 'rejected' && nextStatus !== 'pending') {
     throw new ProductionError('Invalid approval status. Expected "approved", "rejected", or "pending".', 400);
   }
+  const requestedScope: ApprovalScope =
+    input.scope === 'completed_production' ? 'completed_production' : 'storyboard_preview';
 
   if (nextStatus === 'approved') {
     // Re-run QC live so upstream story edits cannot slip past a stale report
@@ -1320,12 +1790,19 @@ export async function reviewProductionApproval(
         400,
       );
     }
+    if (requestedScope === 'completed_production' && !refreshed.production_readiness.is_production_ready) {
+      throw new ProductionError(
+        `Cannot approve as completed production until all readiness checks pass: ${refreshed.production_readiness.blockers.join(' | ')}`,
+        400,
+      );
+    }
     const now = new Date().toISOString();
     const fromStatus = refreshed.approval.status;
     const notes = cleanStr(input.notes, 1000) || null;
     refreshed.approval = {
       ...refreshed.approval,
       status: 'approved',
+      approval_scope: requestedScope,
       approved_script_revision: refreshed.script.revision,
       approved_render_id: refreshed.render.id,
       approved_by: { userId: input.actor.userId, role: input.actor.role },
@@ -1339,7 +1816,7 @@ export async function reviewProductionApproval(
           id: `aprev-${randomUUID()}`,
           from_status: fromStatus,
           to_status: 'approved',
-          notes,
+          notes: notes ? `[${requestedScope}] ${notes}` : `[${requestedScope}]`,
           actor: { userId: input.actor.userId, role: input.actor.role },
           script_revision: refreshed.script.revision,
           render_id: refreshed.render.id,
@@ -1350,7 +1827,7 @@ export async function reviewProductionApproval(
     refreshed.updated_at = now;
     logEvent({
       category: 'approval',
-      message: `Production approved for publishing (script v${refreshed.script.revision}, render ${refreshed.render.id.slice(0, 10)}).`,
+      message: `Production approved (${requestedScope}) for script v${refreshed.script.revision}, render ${refreshed.render.id.slice(0, 10)}.`,
       storyId: refreshed.story_id,
       productionId: refreshed.id,
       actor: input.actor,
@@ -1408,6 +1885,13 @@ export async function runEndToEndProductionPipeline(
     bgmPreset?: BgmPreset;
     watermarkText?: string;
     watermarkPosition?: WatermarkPosition;
+    tone?: string;
+    pacing?: CreativeControls['pacing'];
+    style?: CreativeControls['style'];
+    audience?: string;
+    includeDialogue?: boolean;
+    targetDurationSeconds?: number;
+    providerPreference?: 'auto' | 'local' | 'openai_compatible';
     actor?: ProductionActor | null;
     onProgress?: (stage: string, percent: number, message: string) => void;
   },
@@ -1418,6 +1902,13 @@ export async function runEndToEndProductionPipeline(
     aspectRatio: options?.aspectRatio,
     watermarkText: options?.watermarkText,
     watermarkPosition: options?.watermarkPosition,
+    tone: options?.tone,
+    pacing: options?.pacing,
+    style: options?.style,
+    audience: options?.audience,
+    includeDialogue: options?.includeDialogue,
+    targetDurationSeconds: options?.targetDurationSeconds,
+    providerPreference: options?.providerPreference,
     actor: options?.actor,
   });
 
@@ -1445,7 +1936,54 @@ export async function runEndToEndProductionPipeline(
   return getProduction(created.id);
 }
 
+/**
+ * Complete 10-step composition workflow on an existing production package:
+ * 1-2. Script/scene check -> 3. Visuals -> 4. Real TTS narration attempt -> 5. Sync timings
+ * -> 6. Subtitles -> 7-8. Compose MP4 + watermark -> 9. QC -> 10. Human review state.
+ */
+export async function composeFullProductionVideo(
+  productionId: string,
+  options?: {
+    aspectRatio?: AspectRatio;
+    transition?: 'cut' | 'fade';
+    watermarkText?: string;
+    watermarkPosition?: WatermarkPosition;
+    watermarkOpacity?: number;
+    watermarkEnabled?: boolean;
+    voiceSettings?: Partial<VoiceSettings>;
+    actor?: ProductionActor | null;
+  },
+): Promise<ProductionPackage> {
+  const existing = productionsById.get(productionId);
+  if (!existing) throw new ProductionError('Production package not found.', 404);
+
+  if (!existing.visuals || existing.visuals.frames.length !== existing.script.scenes.length) {
+    await generateVisualStoryboards(productionId, {
+      aspectRatio: options?.aspectRatio ?? existing.aspect_ratio,
+      actor: options?.actor,
+    });
+  }
+  if (!existing.audio) {
+    await generateAudioProduction(productionId, { actor: options?.actor });
+  }
+  // Attempt real TTS narration (honestly remains unavailable if no provider configured)
+  await synthesizeProductionNarrationForPackage(productionId, {
+    voiceSettings: options?.voiceSettings,
+    actor: options?.actor,
+  });
+  return renderProductionVideo(productionId, {
+    aspectRatio: options?.aspectRatio,
+    transition: options?.transition ?? 'fade',
+    watermarkText: options?.watermarkText,
+    watermarkPosition: options?.watermarkPosition,
+    watermarkOpacity: options?.watermarkOpacity,
+    watermarkEnabled: options?.watermarkEnabled,
+    actor: options?.actor,
+  });
+}
+
 export async function resetProductionsForTests(): Promise<void> {
   productionsById.clear();
   await removeAllMediaForTests();
+  await resetVisualAssetLibraryForTests();
 }

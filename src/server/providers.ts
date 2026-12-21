@@ -1,17 +1,34 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 
-export type ProviderMode = 'operational_local' | 'mock_adapter' | 'awaiting_credentials';
+export type ProviderMode =
+  | 'operational_local'
+  | 'configured_unverified'
+  | 'mock_adapter'
+  | 'unimplemented'
+  | 'awaiting_credentials';
+
+export type ProviderCategory =
+  | 'research'
+  | 'llm_story'
+  | 'image_generation'
+  | 'tts_narration'
+  | 'video_composition'
+  | 'qc_approval'
+  | 'publishing'
+  | 'analytics_ops';
 
 export type PublishingPlatform = 'youtube' | 'tiktok' | 'instagram' | 'facebook' | 'x';
 
 export interface ProviderCapabilityStatus {
   id: string;
+  category: ProviderCategory;
   stage: string;
   name: string;
   mode: ProviderMode;
   credentialsConfigured: boolean;
   clientImplemented: boolean;
+  liveVerified: boolean;
   missingEnvVars: string[];
   description: string;
 }
@@ -19,6 +36,7 @@ export interface ProviderCapabilityStatus {
 export interface MediaToolchainStatus {
   ffmpegAvailable: boolean;
   ffmpegPath: string | null;
+  ffprobePath: string | null;
   fontPath: string | null;
   librsvgAvailable: boolean;
   subtitlesFilterAvailable: boolean;
@@ -42,6 +60,51 @@ export function setMediaToolchainOverrideForTests(override: MediaToolchainStatus
     : null;
 }
 
+function isPrivateOrLocalHostname(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase();
+  if (
+    h === 'localhost' ||
+    h === '127.0.0.1' ||
+    h === '::1' ||
+    h === '0.0.0.0' ||
+    h === '169.254.169.254' ||
+    h.endsWith('.local') ||
+    h.endsWith('.internal')
+  ) {
+    return true;
+  }
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (ipv4) {
+    const a = Number(ipv4[1]);
+    const b = Number(ipv4[2]);
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+  }
+  return false;
+}
+
+/**
+ * Validates configurable external provider API base URLs (HTTPS only, blocks private/loopback/metadata hosts).
+ */
+export function validateExternalApiBaseUrl(rawUrl: string | undefined, fallbackUrl: string): string {
+  const candidate = (rawUrl?.trim() || fallbackUrl).replace(/\/+$/, '');
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error(`Invalid external provider base URL: "${candidate}".`);
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error('External provider base URL must use HTTPS.');
+  }
+  if (isPrivateOrLocalHostname(parsed.hostname)) {
+    throw new Error(`External provider base URL host "${parsed.hostname}" is not allowed.`);
+  }
+  return candidate;
+}
+
 export function detectMediaToolchain(forceRefresh = false): MediaToolchainStatus {
   if (testToolchainOverride) {
     return { ...testToolchainOverride, notes: [...testToolchainOverride.notes] };
@@ -59,6 +122,17 @@ export function detectMediaToolchain(forceRefresh = false): MediaToolchainStatus
     if (out) ffmpegPath = out.split('\n')[0].trim();
   } catch {
     ffmpegPath = null;
+  }
+
+  let ffprobePath: string | null = null;
+  try {
+    const out = execFileSync('which', ['ffprobe'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (out) ffprobePath = out.split('\n')[0].trim();
+  } catch {
+    ffprobePath = null;
   }
 
   let librsvgAvailable = false;
@@ -107,7 +181,8 @@ export function detectMediaToolchain(forceRefresh = false): MediaToolchainStatus
     const subNote = subtitlesFilterAvailable
       ? 'and libass subtitle burn-in'
       : 'without subtitle burn-in filter';
-    notes.push(`Local FFmpeg detected at ${ffmpegPath} (${svgNote} ${subNote}).`);
+    const probeNote = ffprobePath ? ' + ffprobe verification' : '';
+    notes.push(`Local FFmpeg detected at ${ffmpegPath} (${svgNote} ${subNote}${probeNote}).`);
   } else {
     notes.push(
       'FFmpeg binary not found; ambient WAV synthesis and MP4 rendering fall back honestly to downloadable package & command recipe.',
@@ -115,13 +190,14 @@ export function detectMediaToolchain(forceRefresh = false): MediaToolchainStatus
   }
   if (!ttsBinaryAvailable) {
     notes.push(
-      'No server TTS binary installed; voiceover remains a mock cue sheet alongside synthesized ambient WAV beds and browser speech preview.',
+      'No local TTS binary installed; voiceover narration honestly reports unavailable unless ELEVENLABS_API_KEY or OPENAI_API_KEY is configured.',
     );
   }
 
   cachedToolchain = {
     ffmpegAvailable: Boolean(ffmpegPath),
     ffmpegPath,
+    ffprobePath,
     fontPath,
     librsvgAvailable,
     subtitlesFilterAvailable,
@@ -142,18 +218,20 @@ function buildUnwiredPublishingAdapter(
   envCheck: { ok: boolean; missing: string[] },
   extraNote: string,
 ): ProviderCapabilityStatus {
-  // Credentials alone MUST NOT make an unwired external publishing client appear operational.
+  // Credentials alone MUST NEVER make an unimplemented publishing client appear operational.
   return {
     id: `publisher-${platform}`,
+    category: 'publishing',
     stage: '10 — Publishing',
     name,
-    mode: envCheck.ok ? 'mock_adapter' : 'awaiting_credentials',
+    mode: envCheck.ok ? 'unimplemented' : 'awaiting_credentials',
     credentialsConfigured: envCheck.ok,
     clientImplemented: false,
+    liveVerified: false,
     missingEnvVars: envCheck.missing,
     description: envCheck.ok
-      ? `Credentials detected, but live ${name} API upload client is not wired in staging. Uses real manual-upload kit; never fabricates live publication.`
-      : `${extraNote} Live API client is not yet wired.`,
+      ? `Credentials detected, but live ${name} API upload client is not implemented in staging. Manual-upload kit remains active; never fabricates live publication.`
+      : `${extraNote} Live API client is not implemented yet.`,
   };
 }
 
@@ -199,143 +277,217 @@ export function getProviderRegistryStatus(env: NodeJS.ProcessEnv = process.env):
   providers: ProviderCapabilityStatus[];
 } {
   const toolchain = detectMediaToolchain();
-  const eleven = hasEnv(env, ['ELEVENLABS_API_KEY']);
   const openai = hasEnv(env, ['OPENAI_API_KEY']);
+  const eleven = hasEnv(env, ['ELEVENLABS_API_KEY']);
   const imageGen = hasEnv(env, ['IMAGE_GEN_API_KEY']);
   const publishing = getPublishingAdapterStatuses(env);
 
   const providers: ProviderCapabilityStatus[] = [
     {
       id: 'research-openalex-crossref',
+      category: 'research',
       stage: '1 — Research Discovery',
       name: 'OpenAlex & Crossref Collectors',
       mode: 'operational_local',
       credentialsConfigured: true,
       clientImplemented: true,
+      liveVerified: false,
       missingEnvVars: [],
       description:
         'Live academic API collection, DOI deduplication, enrichment, abstract recovery, and rule-based scoring.',
     },
     {
       id: 'dossier-verifier',
+      category: 'research',
       stage: '2 — Verification & Integrity',
       name: 'Deterministic Research Dossier Engine',
       mode: 'operational_local',
       credentialsConfigured: true,
       clientImplemented: true,
+      liveVerified: true,
       missingEnvVars: [],
       description: 'Verbatim excerpt extraction, citation traceability, and human verification workflow.',
     },
     {
       id: 'story-intelligence',
-      stage: '3 — Story Development',
-      name: 'Story Bible & Continuity Engine',
+      category: 'llm_story',
+      stage: '3 — Story Universe & Continuity',
+      name: 'Story Bible, Characters & Continuity Engine',
       mode: 'operational_local',
       credentialsConfigured: true,
       clientImplemented: true,
+      liveVerified: true,
       missingEnvVars: [],
       description:
-        'Multi-genre briefs, persistent characters, series/episodes, continuity checks, and version-aware approval.',
+        'Multi-genre briefs, persistent characters with visual appearance notes, relationships, arcs, episodes, and contradiction checks.',
     },
     {
-      id: 'script-local-template',
-      stage: '4 — Script Generation',
-      name: 'Deterministic Storyboard Script Builder',
+      id: 'story-llm-local',
+      category: 'llm_story',
+      stage: '4 — Story-to-Script Engine (Local)',
+      name: 'Deterministic Spoken-Word Story Builder',
       mode: 'operational_local',
       credentialsConfigured: true,
       clientImplemented: true,
+      liveVerified: true,
       missingEnvVars: [],
       description:
-        'Builds editable hooks, narration, dialogue, scene breakdowns, and SRT/VTT subtitles directly from approved story data (no paid LLM required).',
+        'Generates story concepts, opening hooks, spoken-word scripts, emotional progression, and curiosity loops locally with zero paid API keys. Clearly labeled non-AI.',
     },
     {
-      id: 'audio-voice-adapter',
-      stage: '5 — Audio & Voice',
+      id: 'story-llm-openai-compat',
+      category: 'llm_story',
+      stage: '4 — Story-to-Script Engine (LLM)',
+      name: 'OpenAI-Compatible LLM Adapter',
+      mode: openai.ok ? 'configured_unverified' : 'awaiting_credentials',
+      credentialsConfigured: openai.ok,
+      clientImplemented: true,
+      liveVerified: false,
+      missingEnvVars: openai.missing,
+      description: openai.ok
+        ? 'OPENAI_API_KEY detected and REST client implemented (not yet live-verified in this session). Uses configured LLM_BASE_URL / LLM_MODEL.'
+        : 'Optional replaceable LLM adapter for AI-assisted concepts and scripts. Set OPENAI_API_KEY (and optional LLM_BASE_URL / LLM_MODEL) on the server to activate.',
+    },
+    {
+      id: 'tts-elevenlabs',
+      category: 'tts_narration',
+      stage: '5 — AI Narration (ElevenLabs)',
+      name: 'ElevenLabs TTS Adapter',
+      mode: eleven.ok ? 'configured_unverified' : 'awaiting_credentials',
+      credentialsConfigured: eleven.ok,
+      clientImplemented: true,
+      liveVerified: false,
+      missingEnvVars: eleven.missing,
+      description: eleven.ok
+        ? 'ELEVENLABS_API_KEY detected and REST client implemented (not yet live-verified). Defaults to calm, deep male narration.'
+        : 'Optional natural voice narration adapter. Leave empty to honestly report narration unavailable (no silence/ambient faked as voiceover).',
+    },
+    {
+      id: 'tts-openai',
+      category: 'tts_narration',
+      stage: '5 — AI Narration (OpenAI TTS)',
+      name: 'OpenAI Audio Speech Adapter',
+      mode: openai.ok ? 'configured_unverified' : 'awaiting_credentials',
+      credentialsConfigured: openai.ok,
+      clientImplemented: true,
+      liveVerified: false,
+      missingEnvVars: openai.missing,
+      description: openai.ok
+        ? 'OPENAI_API_KEY detected and REST client implemented (not yet live-verified). Defaults to calm deep male voice ("onyx").'
+        : 'Optional natural voice narration adapter with speed control. Leave empty to honestly report narration unavailable.',
+    },
+    {
+      id: 'audio-ambient-ffmpeg',
+      category: 'tts_narration',
+      stage: '5 — Ambient Bed (Local)',
       name: toolchain.ffmpegAvailable
-        ? 'Voiceover Mock + Local Ambient WAV Synthesizer'
-        : 'Voiceover Mock Cue Sheet (No FFmpeg)',
-      mode: 'mock_adapter',
-      credentialsConfigured: eleven.ok || openai.ok,
-      clientImplemented: false,
-      missingEnvVars: eleven.ok || openai.ok ? [] : ['ELEVENLABS_API_KEY', 'OPENAI_API_KEY'],
-      description:
-        eleven.ok || openai.ok
-          ? 'Voice API key detected, but live TTS client is not wired yet. Uses mock voice cue sheets, browser SpeechSynthesis preview, and ambient WAV only when FFmpeg is installed.'
-          : toolchain.ffmpegAvailable
-            ? 'Generates real ambient background WAV beds locally via FFmpeg plus mock voiceover timing cue sheets and browser SpeechSynthesis preview. Neural narration is not synthesized.'
-            : 'FFmpeg is unavailable, so only mock voiceover timing cue sheets and browser SpeechSynthesis preview are active (no WAV synthesized).',
-    },
-    {
-      id: 'visual-storyboard-adapter',
-      stage: '6 — Visual & Scene Generation',
-      name: 'Genre-Styled SVG Storyboard Generator',
-      mode: 'mock_adapter',
-      credentialsConfigured: imageGen.ok,
-      clientImplemented: false,
-      missingEnvVars: imageGen.ok ? [] : ['IMAGE_GEN_API_KEY'],
-      description: imageGen.ok
-        ? 'Image API key detected, but live AI image/video client is not wired yet. Generates local SVG storyboard preview frames (not AI-generated imagery).'
-        : 'Generates real downloadable SVG storyboard preview frames and genre color-graded scene cards locally (not AI-generated imagery).',
-    },
-    {
-      id: 'video-render-ffmpeg',
-      stage: '7 — Video Rendering',
-      name: toolchain.ffmpegAvailable
-        ? toolchain.librsvgAvailable
-          ? 'Local FFmpeg Scene-Storyboard MP4 Renderer'
-          : 'Local FFmpeg Placeholder-Card MP4 Renderer'
-        : 'Render Package & Recipe Builder (No FFmpeg)',
+        ? 'Local FFmpeg Ambient WAV Synthesizer'
+        : 'Ambient WAV Unavailable (No FFmpeg)',
       mode: toolchain.ffmpegAvailable ? 'operational_local' : 'mock_adapter',
       credentialsConfigured: true,
       clientImplemented: toolchain.ffmpegAvailable,
+      liveVerified: toolchain.ffmpegAvailable,
       missingEnvVars: [],
       description: toolchain.ffmpegAvailable
-        ? toolchain.librsvgAvailable
-          ? 'Assembles per-scene SVG storyboard frames into a playable H.264/AAC storyboard preview MP4 with SRT subtitles, disclosure, brand watermark, and ambient WAV only (no TTS narration or AI cinematic footage).'
-          : 'Renders a single-card placeholder preview MP4 with text overlays, subtitles, watermark, and ambient WAV only (librsvg unavailable for SVG scene assembly).'
-        : 'FFmpeg unavailable: builds SRT/VTT subtitles, storyboard SVGs, and an FFmpeg command recipe without fabricating an MP4 file.',
+        ? 'Generates subtle ambient background music beds locally (clearly separated from voiceover narration — never counted as narration).'
+        : 'FFmpeg unavailable; ambient background WAV cannot be synthesized locally.',
     },
     {
-      id: 'qc-engine',
-      stage: '8 — Automated QC',
-      name: '10-Point Production QC Validator',
+      id: 'visual-local-illustrator',
+      category: 'image_generation',
+      stage: '6 — Visuals (Local)',
+      name: 'Scene-Illustrated SVG Generator & Asset Library',
       mode: 'operational_local',
       credentialsConfigured: true,
       clientImplemented: true,
+      liveVerified: true,
       missingEnvVars: [],
       description:
-        'Validates story approval currency, factual integrity, disclosures, hook pacing, subtitle timing/CPS, audio mix, storyboards, watermark, and continuity.',
+        'Produces layered genre-styled SVG scene illustrations with consistent faceless character silhouettes and reusable asset library. Clearly labeled local illustration (not AI-generated images).',
+    },
+    {
+      id: 'visual-image-gen-api',
+      category: 'image_generation',
+      stage: '6 — Visuals (AI Image API)',
+      name: 'OpenAI-Compatible Image Generation Adapter',
+      mode: imageGen.ok ? 'configured_unverified' : 'awaiting_credentials',
+      credentialsConfigured: imageGen.ok,
+      clientImplemented: true,
+      liveVerified: false,
+      missingEnvVars: imageGen.missing,
+      description: imageGen.ok
+        ? 'IMAGE_GEN_API_KEY detected and REST client implemented (not yet live-verified). Generates real PNG scene assets into the confined asset library.'
+        : 'Optional scene-specific AI image generation adapter. When absent, local illustrated SVG scenes are used and clearly labeled non-AI.',
+    },
+    {
+      id: 'video-render-ffmpeg',
+      category: 'video_composition',
+      stage: '7 — Video Composition',
+      name: toolchain.ffmpegAvailable
+        ? toolchain.librsvgAvailable
+          ? 'Local FFmpeg Scene-to-Video Composer'
+          : 'Local FFmpeg Placeholder-Card Composer'
+        : 'Composition Recipe Builder (No FFmpeg)',
+      mode: toolchain.ffmpegAvailable ? 'operational_local' : 'mock_adapter',
+      credentialsConfigured: true,
+      clientImplemented: toolchain.ffmpegAvailable,
+      liveVerified: toolchain.ffmpegAvailable,
+      missingEnvVars: [],
+      description: toolchain.ffmpegAvailable
+        ? toolchain.librsvgAvailable
+          ? 'Composes ordered scene visuals (PNG/SVG), synced narration audio (when present), optional ambient bed, SRT subtitles, watermark, and transitions into H.264/AAC MP4 (9:16, 16:9, 1:1).'
+          : 'Renders single-card preview MP4 with overlays, subtitles, and audio (librsvg unavailable for SVG scene assembly).'
+        : 'FFmpeg unavailable: builds SRT/VTT subtitles, SVG scenes, and an FFmpeg recipe without fabricating an MP4 file.',
+    },
+    {
+      id: 'qc-engine',
+      category: 'qc_approval',
+      stage: '8 — Automated QC & Readiness',
+      name: 'Production-Readiness QC Validator',
+      mode: 'operational_local',
+      credentialsConfigured: true,
+      clientImplemented: true,
+      liveVerified: true,
+      missingEnvVars: [],
+      description:
+        'Enforces script approval, scene visual coverage, character consistency, actual narration audio presence, subtitle timing/CPS, MP4 verification, and separates storyboard previews from completed narrated videos.',
     },
     {
       id: 'human-approval-gate',
-      stage: '9 — Human Approval',
+      category: 'qc_approval',
+      stage: '9 — Human Approval Gate',
       name: 'RBAC Version-Aware Approval Gate',
       mode: 'operational_local',
       credentialsConfigured: true,
       clientImplemented: true,
+      liveVerified: true,
       missingEnvVars: [],
       description:
-        'Blocks publishing until ADMIN approves the exact current script and render revision with zero blocking QC failures.',
+        'Blocks publishing without ADMIN approval of the exact current revision. Enforces strict narration + video readiness before approving as a completed production.',
     },
     ...Object.values(publishing),
     {
       id: 'analytics-local',
+      category: 'analytics_ops',
       stage: '11 — Analytics & Feedback',
       name: 'Local Analytics & Feedback Analyzer',
       mode: 'operational_local',
       credentialsConfigured: true,
       clientImplemented: true,
+      liveVerified: true,
       missingEnvVars: [],
       description:
-        'Records real performance metrics, retention points, and comments with rule-based sentiment/theme analysis and recommendations. External platform analytics pulls are not wired.',
+        'Records real performance metrics, retention points, and comments with rule-based sentiment/theme analysis and recommendations. External platform analytics pulls are not implemented.',
     },
     {
       id: 'scheduler-orchestrator',
+      category: 'analytics_ops',
       stage: '12 — Scheduling & Monitoring',
       name: 'Workflow Scheduler, Retries & Logger',
       mode: 'operational_local',
       credentialsConfigured: true,
       clientImplemented: true,
+      liveVerified: true,
       missingEnvVars: [],
       description:
         'Runs end-to-end production pipelines asynchronously with schedules, retries, failure recovery, concurrency locks, and redacted structured logs.',

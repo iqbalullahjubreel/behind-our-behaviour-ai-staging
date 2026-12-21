@@ -7,7 +7,10 @@ import { detectMediaToolchain } from './providers.js';
 
 const execFileAsync = promisify(execFile);
 
-export const MEDIA_BASE_DIR = path.resolve(os.tmpdir(), 'bob-staging-media');
+const workerSuffix = process.env.VITEST_WORKER_ID
+  ? `-w${process.env.VITEST_WORKER_ID.replace(/[^a-zA-Z0-9_-]/g, '')}`
+  : '';
+export const MEDIA_BASE_DIR = path.resolve(os.tmpdir(), `bob-staging-media${workerSuffix}`);
 
 export type AspectRatio = '9:16' | '16:9' | '1:1';
 export type WatermarkPosition = 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
@@ -46,6 +49,8 @@ export interface RenderSceneInput {
   mood: string;
   captionText: string;
   visualPrompt: string;
+  svgMarkup?: string;
+  pngBuffer?: Buffer;
 }
 
 const GENRE_PALETTES: Record<string, GenrePalette> = {
@@ -388,6 +393,9 @@ export async function renderMp4Video(input: {
   watermarkOpacity: number;
   bgmPreset: BgmPreset;
   bgmVolume: number;
+  narrationAudioFileName?: string | null;
+  includeAmbientBed?: boolean;
+  transition?: 'cut' | 'fade';
   scenes?: RenderSceneInput[];
 }): Promise<
   | {
@@ -400,6 +408,8 @@ export async function renderMp4Video(input: {
       visualAssemblyMode: VisualAssemblyMode;
       sceneFramesAssembled: number;
       subtitlesBurnedIn: boolean;
+      narrationMixedIn: boolean;
+      verifiedMp4: boolean;
     }
   | { ok: false; error: string }
 > {
@@ -437,62 +447,114 @@ export async function renderMp4Video(input: {
     fs.writeFile(disclosurePath, input.disclosureLabel.slice(0, 48), 'utf8'),
   ]);
 
-  const wavResult = await renderAmbientAudioWav({
-    productionId: safeId,
-    durationSeconds: renderDuration,
-    preset: input.bgmPreset,
-  });
-  if (!wavResult.ok) {
-    return { ok: false, error: wavResult.error };
+  let narrationAudioPath: string | null = null;
+  let narrationFileName: string | null = null;
+  if (input.narrationAudioFileName?.trim()) {
+    try {
+      const candidateName = input.narrationAudioFileName.trim().replace(/[^a-zA-Z0-9._-]/g, '');
+      const candidatePath = resolveSafeMediaPath(safeId, candidateName);
+      const stat = await fs.stat(candidatePath);
+      if (stat.size >= 256) {
+        narrationAudioPath = candidatePath;
+        narrationFileName = candidateName;
+      }
+    } catch {
+      narrationAudioPath = null;
+      narrationFileName = null;
+    }
   }
 
-  // Attempt genuine scene-by-scene SVG storyboard rasterization & concat sequence when librsvg is available
+  const includeAmbient = input.includeAmbientBed !== false;
+  if (includeAmbient || !narrationAudioPath) {
+    const wavResult = await renderAmbientAudioWav({
+      productionId: safeId,
+      durationSeconds: renderDuration,
+      preset: input.bgmPreset,
+    });
+    if (!wavResult.ok && !narrationAudioPath) {
+      return { ok: false, error: wavResult.error };
+    }
+  }
+
+  // Assemble scene-specific visual frames (direct PNG assets or librsvg-rasterized SVG illustrations)
   let visualAssemblyMode: VisualAssemblyMode = 'placeholder_card';
   let sceneFramesAssembled = 0;
   let useConcatSequence = false;
 
-  if (toolchain.librsvgAvailable && scenes.length > 0) {
+  if (scenes.length > 0) {
     try {
       const renderedPngNames: Array<{ fileName: string; duration: number }> = [];
       for (const scene of scenes) {
         const num = Math.max(1, Math.floor(scene.sceneNumber));
-        const slideSvgName = `render-scene-${num}.svg`;
         const slidePngName = `render-scene-${num}.png`;
-        const slideSvgPath = resolveSafeMediaPath(safeId, slideSvgName);
-        const svgMarkup = generateStoryboardSvg({
-          sceneNumber: num,
-          totalScenes: scenes.length,
-          storyTitle: input.storyTitle,
-          genre: input.genre,
-          location: scene.location,
-          cameraDirection: scene.cameraDirection,
-          mood: scene.mood,
-          captionText: scene.captionText,
-          visualPrompt: scene.visualPrompt,
-          disclosureLabel: input.disclosureLabel,
-          watermarkText: input.watermarkText,
-          aspectRatio: input.aspectRatio,
-          includeWatermark: false,
-          includeCaptionBox: false,
-        });
-        await fs.writeFile(slideSvgPath, svgMarkup, 'utf8');
+        const slidePngPath = resolveSafeMediaPath(safeId, slidePngName);
+        let prepared = false;
 
-        await execFileAsync(
-          toolchain.ffmpegPath,
-          [
-            '-y',
-            '-i',
-            slideSvgName,
-            '-vf',
-            `scale=${dims.width}:${dims.height}:force_original_aspect_ratio=decrease,pad=${dims.width}:${dims.height}:(ow-iw)/2:(oh-ih)/2:color=${palette.ffmpegColor}`,
-            '-frames:v',
-            '1',
-            slidePngName,
-          ],
-          { cwd: dir, timeout: 15_000 },
-        );
-        const scaledDur = Math.max(0.5, Number((scene.durationSeconds * durationScale).toFixed(2)));
-        renderedPngNames.push({ fileName: slidePngName, duration: scaledDur });
+        if (scene.pngBuffer && scene.pngBuffer.length >= 64) {
+          const rawPngName = `raw-scene-${num}.png`;
+          const rawPngPath = resolveSafeMediaPath(safeId, rawPngName);
+          await fs.writeFile(rawPngPath, scene.pngBuffer);
+          await execFileAsync(
+            toolchain.ffmpegPath,
+            [
+              '-y',
+              '-i',
+              rawPngName,
+              '-vf',
+              `scale=${dims.width}:${dims.height}:force_original_aspect_ratio=decrease,pad=${dims.width}:${dims.height}:(ow-iw)/2:(oh-ih)/2:color=${palette.ffmpegColor}`,
+              '-frames:v',
+              '1',
+              slidePngName,
+            ],
+            { cwd: dir, timeout: 15_000 },
+          );
+          prepared = true;
+        } else if (toolchain.librsvgAvailable) {
+          const slideSvgName = `render-scene-${num}.svg`;
+          const slideSvgPath = resolveSafeMediaPath(safeId, slideSvgName);
+          const svgMarkup =
+            scene.svgMarkup ||
+            generateStoryboardSvg({
+              sceneNumber: num,
+              totalScenes: scenes.length,
+              storyTitle: input.storyTitle,
+              genre: input.genre,
+              location: scene.location,
+              cameraDirection: scene.cameraDirection,
+              mood: scene.mood,
+              captionText: scene.captionText,
+              visualPrompt: scene.visualPrompt,
+              disclosureLabel: input.disclosureLabel,
+              watermarkText: input.watermarkText,
+              aspectRatio: input.aspectRatio,
+              includeWatermark: false,
+              includeCaptionBox: false,
+            });
+          await fs.writeFile(slideSvgPath, svgMarkup, 'utf8');
+
+          await execFileAsync(
+            toolchain.ffmpegPath,
+            [
+              '-y',
+              '-i',
+              slideSvgName,
+              '-vf',
+              `scale=${dims.width}:${dims.height}:force_original_aspect_ratio=decrease,pad=${dims.width}:${dims.height}:(ow-iw)/2:(oh-ih)/2:color=${palette.ffmpegColor}`,
+              '-frames:v',
+              '1',
+              slidePngName,
+            ],
+            { cwd: dir, timeout: 15_000 },
+          );
+          prepared = true;
+        }
+
+        if (prepared) {
+          const scaledDur = Math.max(0.5, Number((scene.durationSeconds * durationScale).toFixed(2)));
+          renderedPngNames.push({ fileName: slidePngName, duration: scaledDur });
+          // Touch check
+          await fs.stat(slidePngPath);
+        }
       }
 
       if (renderedPngNames.length === scenes.length) {
@@ -501,7 +563,6 @@ export async function renderMp4Video(input: {
           lines.push(`file '${item.fileName}'`);
           lines.push(`duration ${item.duration}`);
         }
-        // Standard FFmpeg concat rule: repeat last frame so its duration is respected cleanly
         lines.push(`file '${renderedPngNames[renderedPngNames.length - 1].fileName}'`);
         const concatPath = resolveSafeMediaPath(safeId, 'concat.txt');
         await fs.writeFile(concatPath, `${lines.join('\n')}\n`, 'utf8');
@@ -529,11 +590,13 @@ export async function renderMp4Video(input: {
   const vfParts: string[] = [];
 
   if (!useConcatSequence) {
-    // Transparent fallback card when librsvg/scene SVG assembly is unavailable
     vfParts.push(
       `drawtext=textfile=title.txt${fontArg}:x=(w-text_w)/2:y=h*0.18:fontsize=20:fontcolor=white@0.95`,
       `drawtext=textfile=disclosure.txt${fontArg}:x=(w-text_w)/2:y=h*0.24:fontsize=11:fontcolor=${palette.accent}@0.9`,
     );
+  }
+  if (input.transition === 'fade') {
+    vfParts.push(`fade=t=in:st=0:d=0.45,fade=t=out:st=${Math.max(0.6, renderDuration - 0.55).toFixed(2)}:d=0.55`);
   }
   if (input.watermarkText.trim()) {
     vfParts.push(
@@ -557,18 +620,44 @@ export async function renderMp4Video(input: {
         `color=c=${palette.ffmpegColor}:s=${dims.width}x${dims.height}:d=${renderDuration}:r=15`,
       ];
 
+  let ambientExists = false;
+  try {
+    await fs.stat(resolveSafeMediaPath(safeId, 'ambient.wav'));
+    ambientExists = includeAmbient;
+  } catch {
+    ambientExists = false;
+  }
+
+  const narrationMixedIn = Boolean(narrationAudioPath && narrationFileName);
+  const audioArgs: string[] = [];
+  if (narrationMixedIn && narrationFileName && ambientExists) {
+    audioArgs.push(
+      '-i',
+      narrationFileName,
+      '-i',
+      'ambient.wav',
+      '-filter_complex',
+      `[1:a]volume=1.0[narr];[2:a]volume=${(Number(volume) * 0.35).toFixed(2)}[bgm];[narr][bgm]amix=inputs=2:duration=first:dropout_transition=2[aout]`,
+      '-map',
+      '0:v:0',
+      '-map',
+      '[aout]',
+    );
+  } else if (narrationMixedIn && narrationFileName) {
+    audioArgs.push('-i', narrationFileName, '-map', '0:v:0', '-map', '1:a:0');
+  } else {
+    audioArgs.push('-i', 'ambient.wav', '-af', `volume=${volume}`);
+  }
+
   try {
     await execFileAsync(
       toolchain.ffmpegPath,
       [
         '-y',
         ...videoInputArgs,
-        '-i',
-        'ambient.wav',
+        ...audioArgs,
         '-vf',
         vf,
-        '-af',
-        `volume=${volume}`,
         '-r',
         '15',
         '-c:v',
@@ -588,25 +677,71 @@ export async function renderMp4Video(input: {
         '+faststart',
         'render.mp4',
       ],
-      { cwd: dir, timeout: 45_000 },
+      { cwd: dir, timeout: 60_000 },
     );
 
-    const stat = await fs.stat(outPath);
+    const verification = await verifyMp4FileIntegrity(outPath);
+    if (!verification.valid) {
+      return { ok: false, error: verification.reason || 'Rendered MP4 failed integrity verification.' };
+    }
     return {
       ok: true,
       filePath: outPath,
-      bytes: stat.size,
+      bytes: verification.bytes,
       width: dims.width,
       height: dims.height,
-      durationSeconds: renderDuration,
+      durationSeconds: verification.durationSeconds ?? renderDuration,
       visualAssemblyMode,
       sceneFramesAssembled,
       subtitlesBurnedIn,
+      narrationMixedIn,
+      verifiedMp4: verification.valid,
     };
   } catch (err) {
     return {
       ok: false,
       error: err instanceof Error ? err.message : 'FFmpeg MP4 render failed.',
+    };
+  }
+}
+
+export async function verifyMp4FileIntegrity(filePath: string): Promise<{
+  valid: boolean;
+  bytes: number;
+  durationSeconds: number | null;
+  reason?: string;
+}> {
+  try {
+    const buf = await fs.readFile(filePath);
+    if (buf.length < 512) {
+      return { valid: false, bytes: buf.length, durationSeconds: null, reason: 'MP4 file is unexpectedly small.' };
+    }
+    const ftyp = buf.subarray(4, 8).toString('ascii');
+    if (ftyp !== 'ftyp') {
+      return { valid: false, bytes: buf.length, durationSeconds: null, reason: 'MP4 header missing ftyp box.' };
+    }
+    let durationSeconds: number | null = null;
+    const tc = detectMediaToolchain();
+    if (tc.ffprobePath) {
+      try {
+        const { stdout } = await execFileAsync(
+          tc.ffprobePath,
+          ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', filePath],
+          { timeout: 10_000 },
+        );
+        const val = Number(stdout.trim());
+        if (Number.isFinite(val) && val > 0) durationSeconds = Number(val.toFixed(2));
+      } catch {
+        durationSeconds = null;
+      }
+    }
+    return { valid: true, bytes: buf.length, durationSeconds };
+  } catch (err) {
+    return {
+      valid: false,
+      bytes: 0,
+      durationSeconds: null,
+      reason: err instanceof Error ? err.message : 'Unable to verify MP4 file.',
     };
   }
 }
