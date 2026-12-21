@@ -54,6 +54,7 @@ export interface CollectResearchResult {
   crossrefChecked: number;
   crossrefSaved: number;
   totalSaved: number;
+  skippedDuplicates: number;
   uniqueDois: number;
   providerErrors: string[];
   notes: string;
@@ -63,13 +64,15 @@ export interface CollectResearchResult {
 async function collectOpenAlex(
   contentId: string,
   profile: TopicEvaluationProfile,
+  existingDois: Set<string>,
   seenDois: Set<string>,
   searchPhrases: string[],
   resultsPerSearch: number,
   logs: string[],
-): Promise<{ checked: number; saved: number }> {
+): Promise<{ checked: number; saved: number; skippedDuplicates: number }> {
   let saved = 0;
   let checked = 0;
+  let skippedDuplicates = 0;
 
   for (const phrase of searchPhrases) {
     const params = new URLSearchParams({
@@ -108,7 +111,8 @@ async function collectOpenAlex(
       }
 
       const doi = normalizeDoi(item.doi);
-      if (doi && seenDois.has(doi)) {
+      if (doi && (seenDois.has(doi) || existingDois.has(doi))) {
+        skippedDuplicates += 1;
         continue;
       }
 
@@ -155,26 +159,30 @@ async function collectOpenAlex(
       if (didSave) {
         saved += 1;
         if (doi) seenDois.add(doi);
+      } else {
+        skippedDuplicates += 1;
       }
     }
 
     await sleep(150);
   }
 
-  logs.push(`OpenAlex checked: ${checked}; saved: ${saved}`);
-  return { checked, saved };
+  logs.push(`OpenAlex checked: ${checked}; saved: ${saved}; duplicates skipped: ${skippedDuplicates}`);
+  return { checked, saved, skippedDuplicates };
 }
 
 async function collectCrossref(
   contentId: string,
   profile: TopicEvaluationProfile,
+  existingDois: Set<string>,
   seenDois: Set<string>,
   searchPhrases: string[],
   resultsPerSearch: number,
   logs: string[],
-): Promise<{ checked: number; saved: number }> {
+): Promise<{ checked: number; saved: number; skippedDuplicates: number }> {
   let saved = 0;
   let checked = 0;
+  let skippedDuplicates = 0;
 
   for (const phrase of searchPhrases) {
     const params = new URLSearchParams({
@@ -214,7 +222,8 @@ async function collectCrossref(
       }
 
       const doi = normalizeDoi(item.DOI);
-      if (doi && seenDois.has(doi)) {
+      if (doi && (seenDois.has(doi) || existingDois.has(doi))) {
+        skippedDuplicates += 1;
         continue;
       }
 
@@ -262,14 +271,16 @@ async function collectCrossref(
       if (didSave) {
         saved += 1;
         if (doi) seenDois.add(doi);
+      } else {
+        skippedDuplicates += 1;
       }
     }
 
     await sleep(150);
   }
 
-  logs.push(`Crossref checked: ${checked}; saved: ${saved}`);
-  return { checked, saved };
+  logs.push(`Crossref checked: ${checked}; saved: ${saved}; duplicates skipped: ${skippedDuplicates}`);
+  return { checked, saved, skippedDuplicates };
 }
 
 export type PipelineProgressCallback = (update: {
@@ -319,12 +330,28 @@ export async function runCollectResearch(options?: {
     error_message: null,
   });
 
+  // Seed existing normalized DOIs so re-running collection does not duplicate records across runs/providers
+  const [existingPapers, existingSources] = await Promise.all([
+    store.listPapers(topicRecord.id),
+    store.listSources(topicRecord.id),
+  ]);
+  const existingDois = new Set<string>();
+  for (const paper of existingPapers) {
+    const norm = normalizeDoi(paper.doi);
+    if (norm) existingDois.add(norm);
+  }
+  for (const source of existingSources) {
+    const norm = normalizeDoi(source.doi);
+    if (norm) existingDois.add(norm);
+  }
+
   const seenDois = new Set<string>();
   const providerErrors: string[] = [];
   let openalexChecked = 0;
   let openalexSaved = 0;
   let crossrefChecked = 0;
   let crossrefSaved = 0;
+  let skippedDuplicates = 0;
 
   try {
     options?.onProgress?.({
@@ -336,6 +363,7 @@ export async function runCollectResearch(options?: {
       const oa = await collectOpenAlex(
         topicRecord.id,
         profile,
+        existingDois,
         seenDois,
         searchPhrases,
         resultsPerSearch,
@@ -343,6 +371,7 @@ export async function runCollectResearch(options?: {
       );
       openalexChecked = oa.checked;
       openalexSaved = oa.saved;
+      skippedDuplicates += oa.skippedDuplicates;
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       providerErrors.push(`OpenAlex: ${msg.slice(0, 400)}`);
@@ -358,6 +387,7 @@ export async function runCollectResearch(options?: {
       const cr = await collectCrossref(
         topicRecord.id,
         profile,
+        existingDois,
         seenDois,
         searchPhrases,
         resultsPerSearch,
@@ -365,6 +395,7 @@ export async function runCollectResearch(options?: {
       );
       crossrefChecked = cr.checked;
       crossrefSaved = cr.saved;
+      skippedDuplicates += cr.skippedDuplicates;
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       providerErrors.push(`Crossref: ${msg.slice(0, 400)}`);
@@ -389,7 +420,8 @@ export async function runCollectResearch(options?: {
       `Crossref records checked: ${crossrefChecked}\n` +
       `Crossref records saved: ${crossrefSaved}\n` +
       `Total records saved or submitted: ${totalSaved}\n` +
-      `Unique DOI values encountered: ${seenDois.size}\n\n` +
+      `Duplicate records skipped: ${skippedDuplicates}\n` +
+      `Unique DOI values saved in run: ${seenDois.size}\n\n` +
       screeningNote +
       'Some records may still need manual relevance review. ' +
       'Metadata and abstracts are not proof that a paper supports a particular claim.\n';
@@ -410,7 +442,7 @@ export async function runCollectResearch(options?: {
       error_message: null,
     });
 
-    logs.push(`Research collection finished. Saved: ${totalSaved}`);
+    logs.push(`Research collection finished. Saved: ${totalSaved}; duplicates skipped: ${skippedDuplicates}`);
 
     return {
       topicId: topicRecord.id,
@@ -422,6 +454,7 @@ export async function runCollectResearch(options?: {
       crossrefChecked,
       crossrefSaved,
       totalSaved,
+      skippedDuplicates,
       uniqueDois: seenDois.size,
       providerErrors,
       notes,

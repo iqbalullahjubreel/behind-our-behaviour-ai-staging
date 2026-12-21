@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { getServerConfig } from './config.js';
-import { normalizeDoi } from './textUtils.js';
+import { normalizeDoi, normalizeTitle } from './textUtils.js';
 
 export interface ContentQueueItem {
   id: string;
@@ -283,11 +283,13 @@ export const store = {
       return true;
     }
 
+    const normalizedDoi = normalizeDoi(record.doi);
     const exists = mockSources.some(
       (s) =>
         s.content_id === record.content_id &&
-        s.source_provider === record.source_provider &&
-        s.source_url === record.source_url,
+        ((normalizedDoi && normalizeDoi(s.doi) === normalizedDoi) ||
+          (s.source_provider === record.source_provider &&
+            s.source_url === record.source_url)),
     );
     if (exists) {
       return false;
@@ -301,12 +303,13 @@ export const store = {
     mockSources.push(source);
 
     // Mirror into mockPapers so the full Collect -> Enrich -> Recover -> Evaluate workflow works in-memory
-    const normalizedDoi = normalizeDoi(record.doi);
+    const normalizedRecordTitle = normalizeTitle(record.title);
     const paperExists = mockPapers.some(
       (p) =>
         p.content_id === record.content_id &&
         ((normalizedDoi && normalizeDoi(p.doi) === normalizedDoi) ||
-          p.title.toLowerCase() === record.title.toLowerCase()),
+          (Boolean(normalizedRecordTitle) &&
+            normalizeTitle(p.title) === normalizedRecordTitle)),
     );
 
     if (!paperExists) {

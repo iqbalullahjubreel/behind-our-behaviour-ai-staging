@@ -490,6 +490,7 @@ function summarizeResult(
       crossrefChecked: r.crossrefChecked,
       crossrefSaved: r.crossrefSaved,
       totalSaved: r.totalSaved,
+      skippedDuplicates: r.skippedDuplicates,
       uniqueDois: r.uniqueDois,
       providerErrors: r.providerErrors,
     };

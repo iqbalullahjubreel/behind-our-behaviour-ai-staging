@@ -3,6 +3,7 @@ import {
   PUBLIC_HEADERS,
   cleanRecoveredAbstract,
   fetchJsonWithTimeout,
+  normalizeDoi,
   normalizeTitle,
   reconstructOpenAlexAbstract,
   sleep,
@@ -43,7 +44,7 @@ function doiMatches(
 ): boolean {
   if (!paperDoi) return true;
   if (!candidateDoi) return false;
-  return candidateDoi.toLowerCase().trim() === paperDoi.toLowerCase().trim();
+  return normalizeDoi(candidateDoi) === normalizeDoi(paperDoi);
 }
 
 async function searchCrossref(paper: ResearchPaper, logs: string[]): Promise<RecoveryMatch | null> {

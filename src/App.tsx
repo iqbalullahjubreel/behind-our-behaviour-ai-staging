@@ -112,6 +112,15 @@ interface ResearchPaper {
   evaluation: ResearchEvaluation;
 }
 
+interface ResearchSourceSummary {
+  id: string;
+  content_id: string;
+  source_provider: 'openalex' | 'crossref';
+  doi: string | null;
+  title: string;
+  source_url: string;
+}
+
 interface AppState {
   activeContentId: string;
   defaultContentId: string;
@@ -121,6 +130,7 @@ interface AppState {
   topicProfiles?: TopicProfileSummary[];
   relatedConcepts: string[];
   queue: ContentQueueItem[];
+  sources?: ResearchSourceSummary[];
   papers: ResearchPaper[];
 }
 
@@ -177,6 +187,8 @@ export default function App() {
   const [loadingState, setLoadingState] = useState<boolean>(false);
   const [runningStage, setRunningStage] = useState<PipelineStage | null>(null);
   const [stageSummary, setStageSummary] = useState<string | null>(null);
+  const [stageSummaryTone, setStageSummaryTone] = useState<'success' | 'warning'>('success');
+  const [stageWarnings, setStageWarnings] = useState<string[]>([]);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const [newTopic, setNewTopic] = useState('');
@@ -215,6 +227,8 @@ export default function App() {
     setAdminUsers([]);
     activeJobIdsRef.current.clear();
     setStageSummary(null);
+    setStageSummaryTone('success');
+    setStageWarnings([]);
     setErrorMessage(null);
     if (notice) {
       setAuthNotice(notice);
@@ -464,12 +478,14 @@ export default function App() {
 
   const metrics = useMemo(() => {
     const papers = state?.papers ?? [];
+    const sources = state?.sources ?? [];
     const missingAbstract = papers.filter((p) => !p.abstract?.trim()).length;
     const relevant = papers.filter((p) => p.evaluation.screening_status === 'relevant').length;
     const uncertain = papers.filter((p) => p.evaluation.screening_status === 'uncertain').length;
     const irrelevant = papers.filter((p) => p.evaluation.screening_status === 'irrelevant').length;
     const pending = papers.filter((p) => p.evaluation.screening_status === 'pending').length;
     return {
+      sources: sources.length,
       total: papers.length,
       missingAbstract,
       relevant,
@@ -559,6 +575,8 @@ export default function App() {
     setRunningStage(stage);
     setErrorMessage(null);
     setStageSummary(null);
+    setStageSummaryTone('success');
+    setStageWarnings([]);
 
     try {
       let endpoint = '';
@@ -599,20 +617,32 @@ export default function App() {
       }
 
       if (stage === 'collect') {
+        const warnings: string[] = Array.isArray(data.providerErrors)
+          ? data.providerErrors.map(String)
+          : [];
+        const skippedDupes = Number(data.skippedDuplicates ?? 0);
+        setStageWarnings(warnings);
+        setStageSummaryTone(warnings.length > 0 ? 'warning' : 'success');
         setStageSummary(
-          `Collection complete (${data.profileDisplayName ?? selectedProfileId}): checked ${data.openalexChecked} OpenAlex and ${data.crossrefChecked} Crossref works; saved ${data.totalSaved} new records.`,
+          `Collection ${warnings.length > 0 ? 'completed with provider warnings' : 'complete'} (${data.profileDisplayName ?? selectedProfileId}): checked ${data.openalexChecked} OpenAlex and ${data.crossrefChecked} Crossref works; saved ${data.totalSaved} new records${skippedDupes > 0 ? `, skipped ${skippedDupes} duplicate(s)` : ''}.`,
         );
       } else if (stage === 'enrich') {
+        const failedCount = Number(data.failed ?? 0);
+        setStageSummaryTone(failedCount > 0 ? 'warning' : 'success');
         setStageSummary(
-          `Enrichment complete: ${data.enriched} enriched, ${data.failed} unavailable, ${data.noDoi} without DOI.`,
+          `Enrichment complete: ${data.enriched} enriched, ${failedCount} unavailable, ${data.noDoi} without DOI (out of ${data.totalMissing} missing).`,
         );
       } else if (stage === 'recover') {
+        const failedCount = Number(data.failed ?? 0);
+        setStageSummaryTone(failedCount > 0 ? 'warning' : 'success');
         setStageSummary(
-          `Abstract recovery complete: ${data.recovered} recovered out of ${data.missingFound} missing.`,
+          `Abstract recovery complete: ${data.recovered} recovered, ${failedCount} unrecovered out of ${data.missingFound} missing.`,
         );
       } else if (stage === 'evaluate') {
+        const preserved = Number(data.preservedHistorical ?? 0);
+        setStageSummaryTone('success');
         setStageSummary(
-          `Evaluation complete (${data.evaluatorVersion ?? 'rule-based-v1'} / ${data.profileId ?? selectedProfileId}): ${data.newEvaluations} scored (${data.relevant} relevant, ${data.uncertain} uncertain, ${data.irrelevant} irrelevant, ${data.skipped} skipped).`,
+          `Evaluation complete (${data.evaluatorVersion ?? 'rule-based-v1'} / ${data.profileId ?? selectedProfileId}): ${data.newEvaluations} scored (${data.relevant} relevant, ${data.uncertain} uncertain, ${data.irrelevant} irrelevant, ${data.skipped} skipped${preserved > 0 ? `, ${preserved} historical v1 preserved` : ''}).`,
         );
       }
 
@@ -866,8 +896,30 @@ export default function App() {
         )}
 
         {stageSummary && (
-          <div className="rounded-md border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
-            {stageSummary}
+          <div
+            className={`rounded-md border px-4 py-3 text-sm ${
+              stageSummaryTone === 'warning'
+                ? 'border-amber-300 bg-amber-50 text-amber-950'
+                : 'border-emerald-200 bg-emerald-50 text-emerald-900'
+            }`}
+          >
+            <div className="flex items-start gap-2">
+              {stageSummaryTone === 'warning' ? (
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+              ) : (
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" />
+              )}
+              <div className="space-y-1">
+                <p>{stageSummary}</p>
+                {stageWarnings.length > 0 && (
+                  <ul className="list-disc pl-5 text-xs text-amber-900">
+                    {stageWarnings.map((warning, idx) => (
+                      <li key={idx}>{warning}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </div>
           </div>
         )}
 
@@ -889,16 +941,18 @@ export default function App() {
                     const id = e.target.value;
                     setSelectedContentId(id);
                     const nextItem = state?.queue.find((q) => q.id === id);
-                    if (nextItem?.topic_profile_id) {
-                      handleProfileChange(nextItem.topic_profile_id);
-                    }
+                    const nextProfileId =
+                      nextItem?.topic_profile_id ||
+                      state?.defaultTopicProfileId ||
+                      'procrastination';
+                    handleProfileChange(nextProfileId);
                     void loadState(id);
                   }}
                   className="mt-1.5 w-full rounded-md border border-stone-300 bg-white px-3 py-2 text-sm font-medium text-stone-900 focus:border-stone-700 focus:outline-none"
                 >
                   {(state?.queue ?? []).map((item) => (
                     <option key={item.id} value={item.id}>
-                      {item.topic} ({item.status})
+                      {item.topic} [{item.topic_profile_id || 'procrastination'}] ({item.status})
                     </option>
                   ))}
                 </select>
@@ -929,7 +983,8 @@ export default function App() {
               )}
             </div>
 
-            <div className="grid grid-cols-3 gap-4 sm:grid-cols-6">
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-7">
+              <MetricBox label="Sources" value={metrics.sources} />
               <MetricBox label="Papers" value={metrics.total} />
               <MetricBox label="Missing Abs" value={metrics.missingAbstract} />
               <MetricBox label="Relevant" value={metrics.relevant} tone="emerald" />
@@ -938,6 +993,13 @@ export default function App() {
               <MetricBox label="Pending" value={metrics.pending} tone="blue" />
             </div>
           </div>
+
+          {activeTopic?.error_message && (
+            <div className="mt-4 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
+              <span className="font-semibold">Last topic error: </span>
+              {activeTopic.error_message}
+            </div>
+          )}
 
           {activeTopic?.research_notes && (
             <pre className="mt-4 overflow-x-auto rounded-md border border-stone-200 bg-stone-50 p-3 text-xs whitespace-pre-wrap text-stone-700">
@@ -1282,6 +1344,14 @@ export default function App() {
                         : `Last transient error (retrying): ${job.lastError}`}
                     </p>
                   )}
+
+                  {Array.isArray(job.resultSummary?.providerErrors) &&
+                    job.resultSummary.providerErrors.length > 0 && (
+                      <div className="mt-1.5 rounded border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-900">
+                        <span className="font-semibold">Provider warning(s): </span>
+                        {(job.resultSummary.providerErrors as string[]).join(' | ')}
+                      </div>
+                    )}
                 </li>
               ))}
             </ul>
@@ -1336,7 +1406,9 @@ export default function App() {
             </div>
           ) : filteredPapers.length === 0 ? (
             <div className="py-12 text-center text-sm text-stone-500">
-              No papers match the current filter. Run Collect Research to gather academic works.
+              {canRunResearch
+                ? 'No papers match the current filter. Run Collect Research to gather academic works.'
+                : 'No papers match the current filter.'}
             </div>
           ) : (
             <ul className="divide-y divide-stone-200">
@@ -1561,15 +1633,23 @@ function PipelineCard({
 
 function formatJobSummary(operation: PipelineStage, summary: Record<string, unknown>): string {
   if (operation === 'collect') {
-    return `Saved ${summary.totalSaved ?? 0} (OA ${summary.openalexSaved ?? 0}, CR ${summary.crossrefSaved ?? 0})`;
+    const skipped = Number(summary.skippedDuplicates ?? 0);
+    const warnings = Array.isArray(summary.providerErrors) ? summary.providerErrors.length : 0;
+    const parts = [
+      `Saved ${summary.totalSaved ?? 0} (OA ${summary.openalexSaved ?? 0}, CR ${summary.crossrefSaved ?? 0})`,
+    ];
+    if (skipped > 0) parts.push(`${skipped} dup skipped`);
+    if (warnings > 0) parts.push(`${warnings} warning${warnings === 1 ? '' : 's'}`);
+    return parts.join(' • ');
   }
   if (operation === 'enrich') {
-    return `Enriched ${summary.enriched ?? 0}/${summary.totalMissing ?? 0} (${summary.noDoi ?? 0} no DOI)`;
+    return `Enriched ${summary.enriched ?? 0}/${summary.totalMissing ?? 0} (${summary.failed ?? 0} failed, ${summary.noDoi ?? 0} no DOI)`;
   }
   if (operation === 'recover') {
-    return `Recovered ${summary.recovered ?? 0}/${summary.missingFound ?? 0}`;
+    return `Recovered ${summary.recovered ?? 0}/${summary.missingFound ?? 0} (${summary.failed ?? 0} unrecovered)`;
   }
-  return `Scored ${summary.newEvaluations ?? 0} (R:${summary.relevant ?? 0} U:${summary.uncertain ?? 0} I:${summary.irrelevant ?? 0})`;
+  const preserved = Number(summary.preservedHistorical ?? 0);
+  return `Scored ${summary.newEvaluations ?? 0} (R:${summary.relevant ?? 0} U:${summary.uncertain ?? 0} I:${summary.irrelevant ?? 0}${preserved > 0 ? `, ${preserved} v1 kept` : ''})`;
 }
 
 function JobStatusBadge({ status }: { status: JobStatus }) {
