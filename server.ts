@@ -49,7 +49,23 @@ import {
   createAuthMiddleware,
   extractBearerToken,
   getPermissionsForRole,
+  roleHasPermission,
 } from './src/server/auth.js';
+import {
+  SUGGESTED_STORY_GENRES,
+  StoryError,
+  addOrUpdateCharacter,
+  addOrUpdateEpisode,
+  addStoryFactualClaim,
+  buildContinuityReport,
+  createStoryProject,
+  getStoryProject,
+  linkResearchDossierToStory,
+  listStoryProjects,
+  transitionStoryWorkflow,
+  updateStoryBible,
+  updateStoryProject,
+} from './src/server/stories.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -515,6 +531,335 @@ export function createApp(options?: {
           return res.status(error.statusCode).json({ error: error.message });
         }
         const msg = error instanceof Error ? error.message : 'Failed to update dossier review';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  // --- Stage 1H: Story Intelligence API (in-memory staging persistence) ---
+  app.get('/api/stories', requireAuth, requirePermission('stories:read'), async (req, res) => {
+    try {
+      const stories = await listStoryProjects({
+        classification:
+          typeof req.query.classification === 'string' ? req.query.classification : undefined,
+        workflowStatus:
+          typeof req.query.workflowStatus === 'string' ? req.query.workflowStatus : undefined,
+        genre: typeof req.query.genre === 'string' ? req.query.genre : undefined,
+        structureType:
+          typeof req.query.structureType === 'string' ? req.query.structureType : undefined,
+      });
+      return res.json({
+        stories,
+        suggestedGenres: SUGGESTED_STORY_GENRES,
+        persistence: 'in-memory',
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Failed to list stories';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get(
+    '/api/stories/:storyId',
+    requireAuth,
+    requirePermission('stories:read'),
+    async (req, res) => {
+      try {
+        const story = await getStoryProject(req.params.storyId);
+        return res.json({
+          ...story,
+          continuity_report: buildContinuityReport(story),
+          persistence: 'in-memory',
+        });
+      } catch (error) {
+        if (error instanceof StoryError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to load story';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.post('/api/stories', requireAuth, requirePermission('stories:write'), async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const actor = req.auth ? { userId: req.auth.user.id, role: req.auth.user.role } : null;
+      const created = await createStoryProject({
+        title: body.title,
+        description: body.description,
+        genre: body.genre,
+        tags: body.tags,
+        classification: body.classification,
+        structureType: body.structureType ?? body.structure_type,
+        intendedAudience: body.intendedAudience ?? body.intended_audience,
+        intendedPlatform: body.intendedPlatform ?? body.intended_platform,
+        videoFormat: body.videoFormat ?? body.video_format,
+        targetDurationSeconds: body.targetDurationSeconds ?? body.target_duration_seconds,
+        seriesTitle: body.seriesTitle ?? body.series_title,
+        arcSummary: body.arcSummary ?? body.arc_summary,
+        brief: body.brief,
+        documentedInspiration: body.documentedInspiration ?? body.documented_inspiration,
+        fictionalizedElements: body.fictionalizedElements ?? body.fictionalized_elements,
+        actor,
+      });
+      return res.status(201).json({
+        ...created,
+        continuity_report: buildContinuityReport(created),
+        persistence: 'in-memory',
+      });
+    } catch (error) {
+      if (error instanceof StoryError) {
+        return res.status(error.statusCode).json({ error: error.message });
+      }
+      const msg = error instanceof Error ? error.message : 'Failed to create story';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  app.patch(
+    '/api/stories/:storyId',
+    requireAuth,
+    requirePermission('stories:write'),
+    async (req, res) => {
+      try {
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const updated = await updateStoryProject(req.params.storyId, {
+          ...body,
+          ...(body.structure_type !== undefined ? { structureType: body.structure_type } : {}),
+          ...(body.intended_audience !== undefined
+            ? { intendedAudience: body.intended_audience }
+            : {}),
+          ...(body.intended_platform !== undefined
+            ? { intendedPlatform: body.intended_platform }
+            : {}),
+          ...(body.video_format !== undefined ? { videoFormat: body.video_format } : {}),
+          ...(body.target_duration_seconds !== undefined
+            ? { targetDurationSeconds: body.target_duration_seconds }
+            : {}),
+          ...(body.series_info !== undefined ? { seriesInfo: body.series_info } : {}),
+          ...(body.documented_inspiration !== undefined
+            ? { documentedInspiration: body.documented_inspiration }
+            : {}),
+          ...(body.fictionalized_elements !== undefined
+            ? { fictionalizedElements: body.fictionalized_elements }
+            : {}),
+        });
+        return res.json({
+          ...updated,
+          continuity_report: buildContinuityReport(updated),
+          persistence: 'in-memory',
+        });
+      } catch (error) {
+        if (error instanceof StoryError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to update story';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.patch(
+    '/api/stories/:storyId/review',
+    requireAuth,
+    requirePermission('stories:write'),
+    async (req, res) => {
+      try {
+        if (!req.auth?.user) {
+          return res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+        }
+        const canApprove = roleHasPermission(req.auth.user.role, 'stories:approve');
+        const updated = await transitionStoryWorkflow(req.params.storyId, {
+          status: req.body?.status,
+          notes: req.body?.notes,
+          actor: { userId: req.auth.user.id, role: req.auth.user.role },
+          canApprove,
+        });
+        return res.json({
+          ...updated,
+          continuity_report: buildContinuityReport(updated),
+          persistence: 'in-memory',
+        });
+      } catch (error) {
+        if (error instanceof StoryError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to update story workflow';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.put(
+    '/api/stories/:storyId/bible',
+    requireAuth,
+    requirePermission('stories:write'),
+    async (req, res) => {
+      try {
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const updated = await updateStoryBible(req.params.storyId, body);
+        return res.json({
+          ...updated,
+          continuity_report: buildContinuityReport(updated),
+          persistence: 'in-memory',
+        });
+      } catch (error) {
+        if (error instanceof StoryError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to update story bible';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.post(
+    '/api/stories/:storyId/characters',
+    requireAuth,
+    requirePermission('stories:write'),
+    async (req, res) => {
+      try {
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const { story, character } = await addOrUpdateCharacter(req.params.storyId, body);
+        return res.status(201).json({
+          character,
+          story: { ...story, continuity_report: buildContinuityReport(story) },
+          persistence: 'in-memory',
+        });
+      } catch (error) {
+        if (error instanceof StoryError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to create character';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.patch(
+    '/api/stories/:storyId/characters/:characterId',
+    requireAuth,
+    requirePermission('stories:write'),
+    async (req, res) => {
+      try {
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const { story, character } = await addOrUpdateCharacter(
+          req.params.storyId,
+          body,
+          req.params.characterId,
+        );
+        return res.json({
+          character,
+          story: { ...story, continuity_report: buildContinuityReport(story) },
+          persistence: 'in-memory',
+        });
+      } catch (error) {
+        if (error instanceof StoryError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to update character';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.post(
+    '/api/stories/:storyId/episodes',
+    requireAuth,
+    requirePermission('stories:write'),
+    async (req, res) => {
+      try {
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const { story, episode } = await addOrUpdateEpisode(req.params.storyId, body);
+        return res.status(201).json({
+          episode,
+          story: { ...story, continuity_report: buildContinuityReport(story) },
+          persistence: 'in-memory',
+        });
+      } catch (error) {
+        if (error instanceof StoryError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to create episode';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.patch(
+    '/api/stories/:storyId/episodes/:episodeId',
+    requireAuth,
+    requirePermission('stories:write'),
+    async (req, res) => {
+      try {
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const { story, episode } = await addOrUpdateEpisode(
+          req.params.storyId,
+          body,
+          req.params.episodeId,
+        );
+        return res.json({
+          episode,
+          story: { ...story, continuity_report: buildContinuityReport(story) },
+          persistence: 'in-memory',
+        });
+      } catch (error) {
+        if (error instanceof StoryError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to update episode';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.post(
+    '/api/stories/:storyId/dossiers',
+    requireAuth,
+    requirePermission('stories:write'),
+    async (req, res) => {
+      try {
+        const dossierId = typeof req.body?.dossierId === 'string' ? req.body.dossierId : '';
+        const updated = await linkResearchDossierToStory(req.params.storyId, dossierId);
+        return res.json({
+          ...updated,
+          continuity_report: buildContinuityReport(updated),
+          persistence: 'in-memory',
+        });
+      } catch (error) {
+        if (error instanceof StoryError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to link research dossier';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.post(
+    '/api/stories/:storyId/claims',
+    requireAuth,
+    requirePermission('stories:write'),
+    async (req, res) => {
+      try {
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const { story, claim } = await addStoryFactualClaim(req.params.storyId, {
+          claim_text: body.claim_text,
+          claim_category: body.claim_category,
+          dossier_id: body.dossier_id,
+          reference_ids: body.reference_ids,
+        });
+        return res.status(201).json({
+          claim,
+          story: { ...story, continuity_report: buildContinuityReport(story) },
+          persistence: 'in-memory',
+        });
+      } catch (error) {
+        if (error instanceof StoryError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to add story claim';
         return res.status(500).json({ error: msg });
       }
     },

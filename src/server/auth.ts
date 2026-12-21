@@ -11,6 +11,9 @@ export type Permission =
   | 'research:run'
   | 'jobs:read'
   | 'jobs:create'
+  | 'stories:read'
+  | 'stories:write'
+  | 'stories:approve'
   | 'admin:read'
   | 'admin:users:manage';
 
@@ -21,6 +24,9 @@ export const ROLE_PERMISSIONS: Record<UserRole, readonly Permission[]> = {
     'research:run',
     'jobs:read',
     'jobs:create',
+    'stories:read',
+    'stories:write',
+    'stories:approve',
     'admin:read',
     'admin:users:manage',
   ],
@@ -30,8 +36,10 @@ export const ROLE_PERMISSIONS: Record<UserRole, readonly Permission[]> = {
     'research:run',
     'jobs:read',
     'jobs:create',
+    'stories:read',
+    'stories:write',
   ],
-  VIEWER: ['research:read', 'jobs:read'],
+  VIEWER: ['research:read', 'jobs:read', 'stories:read'],
 };
 
 export function getPermissionsForRole(role: UserRole): Permission[] {

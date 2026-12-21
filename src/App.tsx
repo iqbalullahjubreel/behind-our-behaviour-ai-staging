@@ -24,6 +24,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { DossierPanel } from './components/DossierPanel';
+import { StoryStudioPanel } from './components/StoryStudioPanel';
 
 type ScreeningStatus = 'pending' | 'relevant' | 'uncertain' | 'irrelevant';
 type UserRole = 'ADMIN' | 'RESEARCHER' | 'VIEWER';
@@ -34,6 +35,9 @@ type Permission =
   | 'research:run'
   | 'jobs:read'
   | 'jobs:create'
+  | 'stories:read'
+  | 'stories:write'
+  | 'stories:approve'
   | 'admin:read'
   | 'admin:users:manage';
 
@@ -287,6 +291,8 @@ export default function App() {
   const canWriteResearch = hasPermission('research:write');
   const canRunResearch = hasPermission('research:run');
   const canCreateJobs = hasPermission('jobs:create');
+  const canWriteStories = hasPermission('stories:write');
+  const canApproveStories = hasPermission('stories:approve');
   const canManageAdmin = hasPermission('admin:users:manage');
   const isViewerOnly = Boolean(session?.authenticated && session.user?.role === 'VIEWER');
 
@@ -1364,6 +1370,22 @@ export default function App() {
           contentId={selectedContentId}
           profileId={selectedProfileId}
           canWrite={canWriteResearch}
+          apiFetch={apiFetch}
+          onNotice={(message, tone = 'success') => {
+            setErrorMessage(null);
+            setStageWarnings([]);
+            setStageSummaryTone(tone);
+            setStageSummary(message);
+          }}
+          onError={(message) => {
+            setErrorMessage(message);
+          }}
+        />
+
+        {/* Story Intelligence Studio (Stage 1H) */}
+        <StoryStudioPanel
+          canWrite={canWriteStories}
+          canApprove={canApproveStories}
           apiFetch={apiFetch}
           onNotice={(message, tone = 'success') => {
             setErrorMessage(null);

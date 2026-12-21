@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { getServerConfig } from './config.js';
 import { normalizeDoi, normalizeTitle } from './textUtils.js';
 import type { DossierActor, DossierReviewStatus, ResearchDossier } from './dossier.js';
+import type { StoryProject } from './stories.js';
 
 export interface ContentQueueItem {
   id: string;
@@ -183,6 +184,7 @@ const mockSources: ResearchSource[] = [];
 const mockPapers: ResearchPaper[] = createInitialMockPapers();
 const mockEvaluations = createInitialMockEvaluations(mockPapers);
 const mockDossiers = new Map<string, ResearchDossier>();
+const mockStories = new Map<string, StoryProject>();
 
 export function resetMockStoreForTests(): void {
   mockQueue.splice(0, mockQueue.length, ...createInitialMockQueue());
@@ -193,6 +195,7 @@ export function resetMockStoreForTests(): void {
     mockEvaluations.set(key, val);
   }
   mockDossiers.clear();
+  mockStories.clear();
 }
 
 export const store = {
@@ -460,5 +463,25 @@ export const store = {
     };
     mockDossiers.set(dossierId, structuredClone(updated));
     return structuredClone(updated);
+  },
+
+  async listStories(): Promise<StoryProject[]> {
+    return Array.from(mockStories.values())
+      .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))
+      .map((s) => structuredClone(s));
+  },
+
+  async getStory(storyId: string): Promise<StoryProject | null> {
+    const found = mockStories.get(storyId);
+    return found ? structuredClone(found) : null;
+  },
+
+  async saveStory(story: StoryProject): Promise<StoryProject> {
+    mockStories.set(story.id, structuredClone(story));
+    return structuredClone(story);
+  },
+
+  async deleteStory(storyId: string): Promise<boolean> {
+    return mockStories.delete(storyId);
   },
 };
