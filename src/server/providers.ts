@@ -11,6 +11,7 @@ export interface ProviderCapabilityStatus {
   name: string;
   mode: ProviderMode;
   credentialsConfigured: boolean;
+  clientImplemented: boolean;
   missingEnvVars: string[];
   description: string;
 }
@@ -19,6 +20,8 @@ export interface MediaToolchainStatus {
   ffmpegAvailable: boolean;
   ffmpegPath: string | null;
   fontPath: string | null;
+  librsvgAvailable: boolean;
+  subtitlesFilterAvailable: boolean;
   ttsBinaryAvailable: boolean;
   notes: string[];
 }
@@ -31,21 +34,65 @@ const CANDIDATE_FONTS = [
 ];
 
 let cachedToolchain: MediaToolchainStatus | null = null;
+let testToolchainOverride: MediaToolchainStatus | null = null;
+
+export function setMediaToolchainOverrideForTests(override: MediaToolchainStatus | null): void {
+  testToolchainOverride = override
+    ? { ...override, notes: [...override.notes] }
+    : null;
+}
 
 export function detectMediaToolchain(forceRefresh = false): MediaToolchainStatus {
-  if (cachedToolchain && !forceRefresh) return { ...cachedToolchain, notes: [...cachedToolchain.notes] };
+  if (testToolchainOverride) {
+    return { ...testToolchainOverride, notes: [...testToolchainOverride.notes] };
+  }
+  if (cachedToolchain && !forceRefresh) {
+    return { ...cachedToolchain, notes: [...cachedToolchain.notes] };
+  }
 
   let ffmpegPath: string | null = null;
   try {
-    const out = execFileSync('which', ['ffmpeg'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    const out = execFileSync('which', ['ffmpeg'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
     if (out) ffmpegPath = out.split('\n')[0].trim();
   } catch {
     ffmpegPath = null;
   }
 
+  let librsvgAvailable = false;
+  let subtitlesFilterAvailable = false;
+  if (ffmpegPath) {
+    try {
+      const decoders = execFileSync(ffmpegPath, ['-hide_banner', '-decoders'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 5000,
+      });
+      librsvgAvailable = /\blibrsvg\b/i.test(decoders);
+    } catch {
+      librsvgAvailable = false;
+    }
+
+    try {
+      const filters = execFileSync(ffmpegPath, ['-hide_banner', '-filters'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 5000,
+      });
+      subtitlesFilterAvailable = /\bsubtitles\b/i.test(filters);
+    } catch {
+      subtitlesFilterAvailable = false;
+    }
+  }
+
   let ttsBinaryAvailable = false;
   try {
-    const ttsOut = execFileSync('which', ['espeak-ng'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    const ttsOut = execFileSync('which', ['espeak-ng'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
     ttsBinaryAvailable = Boolean(ttsOut);
   } catch {
     ttsBinaryAvailable = false;
@@ -54,18 +101,30 @@ export function detectMediaToolchain(forceRefresh = false): MediaToolchainStatus
   const fontPath = CANDIDATE_FONTS.find((candidate) => fs.existsSync(candidate)) ?? null;
   const notes: string[] = [];
   if (ffmpegPath) {
-    notes.push(`Local FFmpeg renderer detected at ${ffmpegPath}.`);
+    const svgNote = librsvgAvailable
+      ? 'with librsvg scene-by-scene SVG rasterization'
+      : 'without librsvg (falls back to single-card storyboard preview)';
+    const subNote = subtitlesFilterAvailable
+      ? 'and libass subtitle burn-in'
+      : 'without subtitle burn-in filter';
+    notes.push(`Local FFmpeg detected at ${ffmpegPath} (${svgNote} ${subNote}).`);
   } else {
-    notes.push('FFmpeg binary not found; video rendering falls back to downloadable package & command recipe.');
+    notes.push(
+      'FFmpeg binary not found; ambient WAV synthesis and MP4 rendering fall back honestly to downloadable package & command recipe.',
+    );
   }
   if (!ttsBinaryAvailable) {
-    notes.push('No server TTS binary installed; audio exports include synthesized ambient WAV beds and browser speech preview.');
+    notes.push(
+      'No server TTS binary installed; voiceover remains a mock cue sheet alongside synthesized ambient WAV beds and browser speech preview.',
+    );
   }
 
   cachedToolchain = {
     ffmpegAvailable: Boolean(ffmpegPath),
     ffmpegPath,
     fontPath,
+    librsvgAvailable,
+    subtitlesFilterAvailable,
     ttsBinaryAvailable,
     notes,
   };
@@ -77,71 +136,61 @@ function hasEnv(env: NodeJS.ProcessEnv, keys: string[]): { ok: boolean; missing:
   return { ok: missing.length === 0, missing };
 }
 
+function buildUnwiredPublishingAdapter(
+  platform: PublishingPlatform,
+  name: string,
+  envCheck: { ok: boolean; missing: string[] },
+  extraNote: string,
+): ProviderCapabilityStatus {
+  // Credentials alone MUST NOT make an unwired external publishing client appear operational.
+  return {
+    id: `publisher-${platform}`,
+    stage: '10 — Publishing',
+    name,
+    mode: envCheck.ok ? 'mock_adapter' : 'awaiting_credentials',
+    credentialsConfigured: envCheck.ok,
+    clientImplemented: false,
+    missingEnvVars: envCheck.missing,
+    description: envCheck.ok
+      ? `Credentials detected, but live ${name} API upload client is not wired in staging. Uses real manual-upload kit; never fabricates live publication.`
+      : `${extraNote} Live API client is not yet wired.`,
+  };
+}
+
 export function getPublishingAdapterStatuses(
   env: NodeJS.ProcessEnv = process.env,
 ): Record<PublishingPlatform, ProviderCapabilityStatus> {
-  const yt = hasEnv(env, ['YOUTUBE_CLIENT_ID', 'YOUTUBE_REFRESH_TOKEN']);
-  const tt = hasEnv(env, ['TIKTOK_ACCESS_TOKEN']);
-  const ig = hasEnv(env, ['INSTAGRAM_ACCESS_TOKEN']);
-  const fb = hasEnv(env, ['FACEBOOK_PAGE_ACCESS_TOKEN']);
-  const x = hasEnv(env, ['X_API_KEY']);
-
   return {
-    youtube: {
-      id: 'publisher-youtube',
-      stage: '10 — Publishing',
-      name: 'YouTube Shorts / Video Adapter',
-      mode: yt.ok ? 'operational_local' : 'awaiting_credentials',
-      credentialsConfigured: yt.ok,
-      missingEnvVars: yt.missing,
-      description: yt.ok
-        ? 'YouTube API credentials detected (staging keeps uploads behind explicit approval).'
-        : 'Uses real manual-upload fallback kit (title, description, hashtags, SRT, checklist) until credentials are added.',
-    },
-    tiktok: {
-      id: 'publisher-tiktok',
-      stage: '10 — Publishing',
-      name: 'TikTok Content Adapter',
-      mode: tt.ok ? 'operational_local' : 'awaiting_credentials',
-      credentialsConfigured: tt.ok,
-      missingEnvVars: tt.missing,
-      description: tt.ok
-        ? 'TikTok API token detected.'
-        : 'Uses real manual-upload fallback kit until TIKTOK_ACCESS_TOKEN is configured.',
-    },
-    instagram: {
-      id: 'publisher-instagram',
-      stage: '10 — Publishing',
-      name: 'Instagram Reels Adapter',
-      mode: ig.ok ? 'operational_local' : 'awaiting_credentials',
-      credentialsConfigured: ig.ok,
-      missingEnvVars: ig.missing,
-      description: ig.ok
-        ? 'Instagram Graph token detected.'
-        : 'Uses real manual-upload fallback kit until INSTAGRAM_ACCESS_TOKEN is configured.',
-    },
-    facebook: {
-      id: 'publisher-facebook',
-      stage: '10 — Publishing',
-      name: 'Facebook Reels / Video Adapter',
-      mode: fb.ok ? 'operational_local' : 'awaiting_credentials',
-      credentialsConfigured: fb.ok,
-      missingEnvVars: fb.missing,
-      description: fb.ok
-        ? 'Facebook Page token detected.'
-        : 'Uses real manual-upload fallback kit until FACEBOOK_PAGE_ACCESS_TOKEN is configured.',
-    },
-    x: {
-      id: 'publisher-x',
-      stage: '10 — Publishing',
-      name: 'X (Twitter) Video Adapter',
-      mode: x.ok ? 'operational_local' : 'awaiting_credentials',
-      credentialsConfigured: x.ok,
-      missingEnvVars: x.missing,
-      description: x.ok
-        ? 'X API credentials detected.'
-        : 'Uses real manual-upload fallback kit (280-char safe caption) until X_API_KEY is configured.',
-    },
+    youtube: buildUnwiredPublishingAdapter(
+      'youtube',
+      'YouTube Shorts / Video Adapter',
+      hasEnv(env, ['YOUTUBE_CLIENT_ID', 'YOUTUBE_REFRESH_TOKEN']),
+      'Uses real manual-upload fallback kit (title, description, hashtags, SRT, checklist) until credentials and API client are active.',
+    ),
+    tiktok: buildUnwiredPublishingAdapter(
+      'tiktok',
+      'TikTok Content Adapter',
+      hasEnv(env, ['TIKTOK_ACCESS_TOKEN']),
+      'Uses real manual-upload fallback kit until TIKTOK_ACCESS_TOKEN and API client are active.',
+    ),
+    instagram: buildUnwiredPublishingAdapter(
+      'instagram',
+      'Instagram Reels Adapter',
+      hasEnv(env, ['INSTAGRAM_ACCESS_TOKEN']),
+      'Uses real manual-upload fallback kit until INSTAGRAM_ACCESS_TOKEN and API client are active.',
+    ),
+    facebook: buildUnwiredPublishingAdapter(
+      'facebook',
+      'Facebook Reels / Video Adapter',
+      hasEnv(env, ['FACEBOOK_PAGE_ACCESS_TOKEN']),
+      'Uses real manual-upload fallback kit until FACEBOOK_PAGE_ACCESS_TOKEN and API client are active.',
+    ),
+    x: buildUnwiredPublishingAdapter(
+      'x',
+      'X (Twitter) Video Adapter',
+      hasEnv(env, ['X_API_KEY']),
+      'Uses real manual-upload fallback kit (280-char safe caption) until X_API_KEY and API client are active.',
+    ),
   };
 }
 
@@ -162,8 +211,10 @@ export function getProviderRegistryStatus(env: NodeJS.ProcessEnv = process.env):
       name: 'OpenAlex & Crossref Collectors',
       mode: 'operational_local',
       credentialsConfigured: true,
+      clientImplemented: true,
       missingEnvVars: [],
-      description: 'Live academic API collection, DOI deduplication, enrichment, abstract recovery, and rule-based scoring.',
+      description:
+        'Live academic API collection, DOI deduplication, enrichment, abstract recovery, and rule-based scoring.',
     },
     {
       id: 'dossier-verifier',
@@ -171,6 +222,7 @@ export function getProviderRegistryStatus(env: NodeJS.ProcessEnv = process.env):
       name: 'Deterministic Research Dossier Engine',
       mode: 'operational_local',
       credentialsConfigured: true,
+      clientImplemented: true,
       missingEnvVars: [],
       description: 'Verbatim excerpt extraction, citation traceability, and human verification workflow.',
     },
@@ -180,8 +232,10 @@ export function getProviderRegistryStatus(env: NodeJS.ProcessEnv = process.env):
       name: 'Story Bible & Continuity Engine',
       mode: 'operational_local',
       credentialsConfigured: true,
+      clientImplemented: true,
       missingEnvVars: [],
-      description: 'Multi-genre briefs, persistent characters, series/episodes, continuity checks, and version-aware approval.',
+      description:
+        'Multi-genre briefs, persistent characters, series/episodes, continuity checks, and version-aware approval.',
     },
     {
       id: 'script-local-template',
@@ -189,20 +243,27 @@ export function getProviderRegistryStatus(env: NodeJS.ProcessEnv = process.env):
       name: 'Deterministic Storyboard Script Builder',
       mode: 'operational_local',
       credentialsConfigured: true,
+      clientImplemented: true,
       missingEnvVars: [],
-      description: 'Builds editable hooks, narration, dialogue, scene breakdowns, and SRT/VTT subtitles directly from approved story data (no paid LLM required).',
+      description:
+        'Builds editable hooks, narration, dialogue, scene breakdowns, and SRT/VTT subtitles directly from approved story data (no paid LLM required).',
     },
     {
       id: 'audio-voice-adapter',
       stage: '5 — Audio & Voice',
-      name: 'Voiceover Mock + Real Ambient Audio Bed',
+      name: toolchain.ffmpegAvailable
+        ? 'Voiceover Mock + Local Ambient WAV Synthesizer'
+        : 'Voiceover Mock Cue Sheet (No FFmpeg)',
       mode: 'mock_adapter',
       credentialsConfigured: eleven.ok || openai.ok,
+      clientImplemented: false,
       missingEnvVars: eleven.ok || openai.ok ? [] : ['ELEVENLABS_API_KEY', 'OPENAI_API_KEY'],
       description:
         eleven.ok || openai.ok
-          ? 'Voice API key detected in environment; live TTS client is not wired yet, so this stage uses mock cue sheets, real local ambient WAV beds, and browser SpeechSynthesis preview.'
-          : 'Generates genuine ambient background WAV audio locally plus timing cue sheets and browser SpeechSynthesis preview. Neural voiceover synthesis uses a mock manifest until voice API credentials are connected.',
+          ? 'Voice API key detected, but live TTS client is not wired yet. Uses mock voice cue sheets, browser SpeechSynthesis preview, and ambient WAV only when FFmpeg is installed.'
+          : toolchain.ffmpegAvailable
+            ? 'Generates real ambient background WAV beds locally via FFmpeg plus mock voiceover timing cue sheets and browser SpeechSynthesis preview. Neural narration is not synthesized.'
+            : 'FFmpeg is unavailable, so only mock voiceover timing cue sheets and browser SpeechSynthesis preview are active (no WAV synthesized).',
     },
     {
       id: 'visual-storyboard-adapter',
@@ -210,22 +271,29 @@ export function getProviderRegistryStatus(env: NodeJS.ProcessEnv = process.env):
       name: 'Genre-Styled SVG Storyboard Generator',
       mode: 'mock_adapter',
       credentialsConfigured: imageGen.ok,
+      clientImplemented: false,
       missingEnvVars: imageGen.ok ? [] : ['IMAGE_GEN_API_KEY'],
-      description:
-        imageGen.ok
-          ? 'Image API key detected in environment; live image client is not wired yet, so this stage uses real local SVG storyboard frames.'
-          : 'Generates real downloadable SVG storyboard frames and genre color-graded scene cards locally. External AI image/video generation is mocked until IMAGE_GEN_API_KEY is connected.',
+      description: imageGen.ok
+        ? 'Image API key detected, but live AI image/video client is not wired yet. Generates local SVG storyboard preview frames (not AI-generated imagery).'
+        : 'Generates real downloadable SVG storyboard preview frames and genre color-graded scene cards locally (not AI-generated imagery).',
     },
     {
       id: 'video-render-ffmpeg',
       stage: '7 — Video Rendering',
-      name: toolchain.ffmpegAvailable ? 'Local FFmpeg MP4 Renderer' : 'Render Package & Recipe Builder',
+      name: toolchain.ffmpegAvailable
+        ? toolchain.librsvgAvailable
+          ? 'Local FFmpeg Scene-Storyboard MP4 Renderer'
+          : 'Local FFmpeg Placeholder-Card MP4 Renderer'
+        : 'Render Package & Recipe Builder (No FFmpeg)',
       mode: toolchain.ffmpegAvailable ? 'operational_local' : 'mock_adapter',
       credentialsConfigured: true,
+      clientImplemented: toolchain.ffmpegAvailable,
       missingEnvVars: [],
       description: toolchain.ffmpegAvailable
-        ? 'Renders real playable H.264/AAC MP4 videos with burned-in SRT subtitles, synthesized ambient background audio, and brand watermark. Note: voiceover narration track is not TTS-synthesized.'
-        : 'Builds SRT/VTT subtitles, audio mix spec, watermark spec, and FFmpeg command recipe.',
+        ? toolchain.librsvgAvailable
+          ? 'Assembles per-scene SVG storyboard frames into a playable H.264/AAC storyboard preview MP4 with SRT subtitles, disclosure, brand watermark, and ambient WAV only (no TTS narration or AI cinematic footage).'
+          : 'Renders a single-card placeholder preview MP4 with text overlays, subtitles, watermark, and ambient WAV only (librsvg unavailable for SVG scene assembly).'
+        : 'FFmpeg unavailable: builds SRT/VTT subtitles, storyboard SVGs, and an FFmpeg command recipe without fabricating an MP4 file.',
     },
     {
       id: 'qc-engine',
@@ -233,8 +301,10 @@ export function getProviderRegistryStatus(env: NodeJS.ProcessEnv = process.env):
       name: '10-Point Production QC Validator',
       mode: 'operational_local',
       credentialsConfigured: true,
+      clientImplemented: true,
       missingEnvVars: [],
-      description: 'Validates story approval currency, factual integrity, disclosures, hook pacing, subtitle timing/CPS, audio mix, storyboards, watermark, and continuity.',
+      description:
+        'Validates story approval currency, factual integrity, disclosures, hook pacing, subtitle timing/CPS, audio mix, storyboards, watermark, and continuity.',
     },
     {
       id: 'human-approval-gate',
@@ -242,8 +312,10 @@ export function getProviderRegistryStatus(env: NodeJS.ProcessEnv = process.env):
       name: 'RBAC Version-Aware Approval Gate',
       mode: 'operational_local',
       credentialsConfigured: true,
+      clientImplemented: true,
       missingEnvVars: [],
-      description: 'Blocks publishing until ADMIN approves the exact current script and render revision with zero blocking QC failures.',
+      description:
+        'Blocks publishing until ADMIN approves the exact current script and render revision with zero blocking QC failures.',
     },
     ...Object.values(publishing),
     {
@@ -252,8 +324,10 @@ export function getProviderRegistryStatus(env: NodeJS.ProcessEnv = process.env):
       name: 'Local Analytics & Feedback Analyzer',
       mode: 'operational_local',
       credentialsConfigured: true,
+      clientImplemented: true,
       missingEnvVars: [],
-      description: 'Records real performance metrics, retention points, and comments with rule-based sentiment/theme analysis and recommendations. External platform analytics pulls await API credentials.',
+      description:
+        'Records real performance metrics, retention points, and comments with rule-based sentiment/theme analysis and recommendations. External platform analytics pulls are not wired.',
     },
     {
       id: 'scheduler-orchestrator',
@@ -261,8 +335,10 @@ export function getProviderRegistryStatus(env: NodeJS.ProcessEnv = process.env):
       name: 'Workflow Scheduler, Retries & Logger',
       mode: 'operational_local',
       credentialsConfigured: true,
+      clientImplemented: true,
       missingEnvVars: [],
-      description: 'Runs end-to-end production pipelines asynchronously with schedules, retries, failure recovery, concurrency locks, and redacted structured logs.',
+      description:
+        'Runs end-to-end production pipelines asynchronously with schedules, retries, failure recovery, concurrency locks, and redacted structured logs.',
     },
   ];
 

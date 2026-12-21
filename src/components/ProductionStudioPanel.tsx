@@ -147,6 +147,11 @@ interface ProductionPackage {
     mp4_artifact_ready: boolean;
     mp4_size_bytes: number;
     mp4_duration_seconds: number;
+    render_kind: 'storyboard_preview_mp4' | 'package_only';
+    visual_assembly_mode: 'scene_svg_sequence' | 'placeholder_card' | 'none';
+    scene_frames_assembled: number;
+    subtitles_burned_in: boolean;
+    is_ai_generated_video: boolean;
     resolution: string;
     fps: number;
     codec: string;
@@ -822,7 +827,7 @@ export function ProductionStudioPanel({
               Production Studio (Stages 4–10)
             </h2>
             <p className="text-xs text-stone-500">
-              Scripts, ambient WAV audio, SVG storyboards, real FFmpeg MP4 renders, QC, human approval, and publishing adapters.
+              Scripts, ambient WAV audio, SVG storyboards, FFmpeg storyboard preview renders, QC, human approval, and publishing kits.
             </p>
           </div>
         </div>
@@ -1105,8 +1110,8 @@ export function ProductionStudioPanel({
             {activeTab === 'audio' && (
               <div className="space-y-4">
                 <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-950">
-                  <strong>Honest Adapter Notice:</strong> Background ambient audio is synthesized locally into a real playable WAV file via FFmpeg.
-                  Voiceover narration currently produces a <strong>mock cue sheet</strong> awaiting TTS API credentials (<code className="text-[11px]">ELEVENLABS_API_KEY</code> or <code className="text-[11px]">OPENAI_API_KEY</code>). Use the browser speech button for an instant client-side audio preview.
+                  <strong>Honest Adapter Notice:</strong> Background ambient audio is synthesized locally into a real playable WAV file only when FFmpeg is installed.
+                  Voiceover narration currently produces a <strong>mock cue sheet</strong> (live TTS client is not yet wired in staging even if <code className="text-[11px]">ELEVENLABS_API_KEY</code> or <code className="text-[11px]">OPENAI_API_KEY</code> is set). Use the browser speech button for an instant client-side preview.
                 </div>
 
                 <div className="grid gap-3 md:grid-cols-4">
@@ -1247,7 +1252,7 @@ export function ProductionStudioPanel({
               <div className="space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="text-xs text-stone-600">
-                    Genre-styled storyboard preview frames and downloadable SVG files. External AI image/video generation is mocked until <code className="text-[11px]">IMAGE_GEN_API_KEY</code> is configured.
+                    Genre-styled SVG storyboard preview frames (not AI-generated imagery). External AI image/video clients are not yet wired in this staging runtime.
                   </p>
                   <button
                     type="button"
@@ -1378,7 +1383,7 @@ export function ProductionStudioPanel({
                     className="inline-flex items-center gap-1.5 rounded-md bg-stone-900 px-3 py-2 text-xs font-medium text-white hover:bg-stone-800 disabled:opacity-50"
                   >
                     {busyAction === 'render' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Film className="h-3.5 w-3.5" />}
-                    Render MP4 Video &amp; Run QC
+                    Render Storyboard MP4 &amp; Run QC
                   </button>
                   {activeProduction.render.mp4_artifact_ready && (
                     <button
@@ -1442,7 +1447,13 @@ export function ProductionStudioPanel({
                 <div className="grid gap-4 lg:grid-cols-2">
                   <div className="rounded-lg border border-stone-200 bg-stone-50 p-3">
                     <div className="mb-2 flex items-center justify-between text-xs">
-                      <span className="font-semibold text-stone-900">Rendered Video Preview</span>
+                      <span className="font-semibold text-stone-900">
+                        {activeProduction.render.mp4_artifact_ready
+                          ? activeProduction.render.visual_assembly_mode === 'scene_svg_sequence'
+                            ? `Scene-Based Storyboard Preview MP4 (${activeProduction.render.scene_frames_assembled} SVG scenes)`
+                            : 'Placeholder Card Preview MP4 (single card)'
+                          : 'Package Only (no MP4 rendered)'}
+                      </span>
                       <span className="font-mono text-[11px] text-stone-600">
                         {activeProduction.render.resolution} • {activeProduction.render.codec}
                       </span>
@@ -1450,18 +1461,30 @@ export function ProductionStudioPanel({
                     {videoBlobUrl ? (
                       <video controls playsInline src={videoBlobUrl} className="max-h-96 w-full rounded bg-black" />
                     ) : (
-                      <div className="flex h-48 items-center justify-center rounded border border-dashed border-stone-300 text-xs text-stone-500">
-                        Click &ldquo;Render MP4 Video &amp; Run QC&rdquo; to generate a playable H.264/AAC MP4.
+                      <div className="flex h-48 items-center justify-center rounded border border-dashed border-stone-300 px-4 text-center text-xs text-stone-500">
+                        {activeProduction.render.encoding_mode === 'local_package_only' && activeProduction.render.rendered_at
+                          ? 'FFmpeg is unavailable in this runtime, so no MP4 was generated. Download the SRT, VTT, SVG storyboards, or JSON bundle and use the recipe.'
+                          : 'Click "Render Storyboard MP4 & Run QC" to assemble a playable storyboard preview MP4.'}
                       </div>
                     )}
-                    <p className="mt-2 text-[11px] text-amber-900">
-                      Audio track status: <strong>ambient background bed only</strong> (no TTS voiceover synthesized in this runtime).
-                    </p>
+                    <div className="mt-2 space-y-1 text-[11px] text-amber-900">
+                      <p>
+                        <strong>Visuals:</strong>{' '}
+                        {activeProduction.render.mp4_artifact_ready
+                          ? activeProduction.render.visual_assembly_mode === 'scene_svg_sequence'
+                            ? `${activeProduction.render.scene_frames_assembled} scene SVG storyboard frame(s) assembled in sequence — not AI-generated cinematic video.`
+                            : 'Single fallback placeholder card — not AI-generated cinematic video.'
+                          : 'No MP4 video rendered yet (storyboard preview package only).'}
+                      </p>
+                      <p>
+                        <strong>Audio:</strong> Ambient background bed only — no TTS voiceover narration synthesized.
+                      </p>
+                    </div>
                   </div>
 
                   <div className="space-y-2 rounded-lg border border-stone-200 bg-stone-50 p-3">
                     <div className="flex items-center justify-between">
-                      <span className="text-xs font-semibold text-stone-900">FFmpeg Command Recipe (1080p)</span>
+                      <span className="text-xs font-semibold text-stone-900">FFmpeg Scene-Assembly Recipe (1080p)</span>
                       <button
                         type="button"
                         onClick={() => void handleCopyText(activeProduction.render.ffmpeg_recipe, 'FFmpeg recipe')}
@@ -1476,7 +1499,8 @@ export function ProductionStudioPanel({
                     </pre>
                     <div className="text-[11px] text-stone-600">
                       Subtitles: <strong>{activeProduction.render.subtitle_cue_count} cues</strong> • Peak CPS:{' '}
-                      <strong>{activeProduction.render.max_subtitle_cps}</strong>
+                      <strong>{activeProduction.render.max_subtitle_cps}</strong> • Burned into MP4:{' '}
+                      <strong>{activeProduction.render.subtitles_burned_in ? 'yes' : 'no'}</strong>
                     </div>
                   </div>
                 </div>

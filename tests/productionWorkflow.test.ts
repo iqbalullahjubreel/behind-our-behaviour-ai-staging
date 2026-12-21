@@ -9,6 +9,11 @@ import { resetProductionsForTests } from '../src/server/production.js';
 import { resetPublishingForTests } from '../src/server/publishing.js';
 import { resetAnalyticsForTests } from '../src/server/analytics.js';
 import { resetSchedulerForTests } from '../src/server/scheduler.js';
+import {
+  detectMediaToolchain,
+  getProviderRegistryStatus,
+  setMediaToolchainOverrideForTests,
+} from '../src/server/providers.js';
 
 describe('Stages 4–12 — Complete Storytelling Production Workflow', () => {
   const testConfig = loadServerConfig({ APP_ENV: 'staging', NODE_ENV: 'test' });
@@ -71,6 +76,7 @@ describe('Stages 4–12 — Complete Storytelling Production Workflow', () => {
     clearLogsForTests();
     resetPublishingForTests();
     resetAnalyticsForTests();
+    setMediaToolchainOverrideForTests(null);
     resetSchedulerForTests();
     await resetProductionsForTests();
 
@@ -86,6 +92,7 @@ describe('Stages 4–12 — Complete Storytelling Production Workflow', () => {
   });
 
   afterAll(async () => {
+    setMediaToolchainOverrideForTests(null);
     resetSchedulerForTests();
     await resetProductionsForTests();
   });
@@ -107,61 +114,84 @@ describe('Stages 4–12 — Complete Storytelling Production Workflow', () => {
         watermarkPosition: 'bottom-right',
       });
 
+    const toolchain = detectMediaToolchain(true);
     expect(pipeRes.status).toBe(201);
     const prod = pipeRes.body;
     expect(prod.script.scenes.length).toBeGreaterThanOrEqual(4);
-    expect(prod.audio.ambient_wav_ready).toBe(true);
     expect(prod.audio.voiceover_status).toBe('mock_cue_sheet_awaiting_tts');
     expect(prod.visuals.frames.length).toBe(prod.script.scenes.length);
     expect(prod.visuals.is_ai_generated).toBe(false);
     expect(prod.render.subtitles_generated).toBe(true);
     expect(prod.render.subtitle_cue_count).toBeGreaterThan(0);
-    expect(prod.render.mp4_artifact_ready).toBe(true);
-    expect(prod.render.mp4_size_bytes).toBeGreaterThan(1000);
+    expect(prod.render.is_ai_generated_video).toBe(false);
     expect(prod.qc.blocking_failures).toEqual([]);
     expect(prod.approval.status).toBe('pending');
 
-    // Verify real MP4 file magic bytes (ftyp) + Range request support
-    const mp4Res = await request(app)
-      .get(`/api/productions/${prod.id}/media/video.mp4`)
-      .set('Authorization', `Bearer ${viewerToken}`)
-      .buffer(true)
-      .parse((res, cb) => {
-        const chunks: Buffer[] = [];
-        res.on('data', (c) => chunks.push(Buffer.from(c)));
-        res.on('end', () => cb(null, Buffer.concat(chunks)));
-      });
-    expect(mp4Res.status).toBe(200);
-    expect(mp4Res.headers['content-type']).toContain('video/mp4');
-    expect(mp4Res.headers['x-content-type-options']).toBe('nosniff');
-    const mp4Buf = mp4Res.body as Buffer;
-    expect(mp4Buf.subarray(4, 8).toString('ascii')).toBe('ftyp');
+    if (toolchain.ffmpegAvailable) {
+      expect(prod.audio.ambient_wav_ready).toBe(true);
+      expect(prod.render.mp4_artifact_ready).toBe(true);
+      expect(prod.render.mp4_size_bytes).toBeGreaterThan(1000);
+      expect(prod.render.render_kind).toBe('storyboard_preview_mp4');
+      if (toolchain.librsvgAvailable) {
+        expect(prod.render.visual_assembly_mode).toBe('scene_svg_sequence');
+        expect(prod.render.scene_frames_assembled).toBe(prod.script.scenes.length);
+      } else {
+        expect(prod.render.visual_assembly_mode).toBe('placeholder_card');
+      }
 
-    const rangeRes = await request(app)
-      .get(`/api/productions/${prod.id}/media/video.mp4`)
-      .set('Authorization', `Bearer ${viewerToken}`)
-      .set('Range', 'bytes=0-15')
-      .buffer(true)
-      .parse((res, cb) => {
-        const chunks: Buffer[] = [];
-        res.on('data', (c) => chunks.push(Buffer.from(c)));
-        res.on('end', () => cb(null, Buffer.concat(chunks)));
-      });
-    expect(rangeRes.status).toBe(206);
-    expect((rangeRes.body as Buffer).length).toBe(16);
+      // Verify real MP4 file magic bytes (ftyp) + Range request support
+      const mp4Res = await request(app)
+        .get(`/api/productions/${prod.id}/media/video.mp4`)
+        .set('Authorization', `Bearer ${viewerToken}`)
+        .buffer(true)
+        .parse((res, cb) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c) => chunks.push(Buffer.from(c)));
+          res.on('end', () => cb(null, Buffer.concat(chunks)));
+        });
+      expect(mp4Res.status).toBe(200);
+      expect(mp4Res.headers['content-type']).toContain('video/mp4');
+      expect(mp4Res.headers['x-content-type-options']).toBe('nosniff');
+      const mp4Buf = mp4Res.body as Buffer;
+      expect(mp4Buf.subarray(4, 8).toString('ascii')).toBe('ftyp');
 
-    // Verify real WAV magic bytes (RIFF)
-    const wavRes = await request(app)
-      .get(`/api/productions/${prod.id}/media/ambient.wav`)
-      .set('Authorization', `Bearer ${viewerToken}`)
-      .buffer(true)
-      .parse((res, cb) => {
-        const chunks: Buffer[] = [];
-        res.on('data', (c) => chunks.push(Buffer.from(c)));
-        res.on('end', () => cb(null, Buffer.concat(chunks)));
-      });
-    expect(wavRes.status).toBe(200);
-    expect((wavRes.body as Buffer).subarray(0, 4).toString('ascii')).toBe('RIFF');
+      const rangeRes = await request(app)
+        .get(`/api/productions/${prod.id}/media/video.mp4`)
+        .set('Authorization', `Bearer ${viewerToken}`)
+        .set('Range', 'bytes=0-15')
+        .buffer(true)
+        .parse((res, cb) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c) => chunks.push(Buffer.from(c)));
+          res.on('end', () => cb(null, Buffer.concat(chunks)));
+        });
+      expect(rangeRes.status).toBe(206);
+      expect((rangeRes.body as Buffer).length).toBe(16);
+
+      // Verify real WAV magic bytes (RIFF)
+      const wavRes = await request(app)
+        .get(`/api/productions/${prod.id}/media/ambient.wav`)
+        .set('Authorization', `Bearer ${viewerToken}`)
+        .buffer(true)
+        .parse((res, cb) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c) => chunks.push(Buffer.from(c)));
+          res.on('end', () => cb(null, Buffer.concat(chunks)));
+        });
+      expect(wavRes.status).toBe(200);
+      expect((wavRes.body as Buffer).subarray(0, 4).toString('ascii')).toBe('RIFF');
+    } else {
+      expect(prod.audio.ambient_wav_ready).toBe(false);
+      expect(prod.render.mp4_artifact_ready).toBe(false);
+      expect(prod.render.render_kind).toBe('package_only');
+      expect(prod.render.visual_assembly_mode).toBe('none');
+      expect(
+        (await request(app).get(`/api/productions/${prod.id}/media/video.mp4`).set('Authorization', `Bearer ${viewerToken}`)).status,
+      ).toBe(404);
+      expect(
+        (await request(app).get(`/api/productions/${prod.id}/media/ambient.wav`).set('Authorization', `Bearer ${viewerToken}`)).status,
+      ).toBe(404);
+    }
 
     // Verify SVG storyboard escapes XSS payloads and sends CSP sandbox + attachment header
     const svgRes = await request(app)
@@ -419,5 +449,109 @@ describe('Stages 4–12 — Complete Storytelling Production Workflow', () => {
       .delete(`/api/schedules/${schedRes.body.id}`)
       .set('Authorization', `Bearer ${adminToken}`);
     expect(delRes.status).toBe(200);
+  });
+
+  it('falls back honestly without faking WAV or MP4 when FFmpeg is unavailable', async () => {
+    const storyId = await createApprovedStory({ title: 'No FFmpeg Fallback Story' });
+    setMediaToolchainOverrideForTests({
+      ffmpegAvailable: false,
+      ffmpegPath: null,
+      fontPath: null,
+      librsvgAvailable: false,
+      subtitlesFilterAvailable: false,
+      ttsBinaryAvailable: false,
+      notes: ['FFmpeg disabled for deterministic fallback test.'],
+    });
+
+    try {
+      const pipeRes = await request(app)
+        .post('/api/productions/pipeline')
+        .set('Authorization', `Bearer ${researcherToken}`)
+        .send({ storyId, aspectRatio: '9:16' });
+      expect(pipeRes.status).toBe(201);
+      const prod = pipeRes.body;
+
+      expect(prod.audio.ambient_wav_ready).toBe(false);
+      expect(prod.audio.ambient_wav_bytes).toBe(0);
+      expect(prod.render.status).toBe('package_only');
+      expect(prod.render.encoding_mode).toBe('local_package_only');
+      expect(prod.render.video_file_generated).toBe(false);
+      expect(prod.render.mp4_artifact_ready).toBe(false);
+      expect(prod.render.render_kind).toBe('package_only');
+      expect(prod.render.visual_assembly_mode).toBe('none');
+      expect(prod.render.scene_frames_assembled).toBe(0);
+      expect(prod.render.subtitles_burned_in).toBe(false);
+      expect(prod.render.ffmpeg_recipe).toContain('concat.txt');
+
+      // Media endpoints must honestly return 404 (no fake WAV/MP4 files created)
+      expect(
+        (await request(app).get(`/api/productions/${prod.id}/media/video.mp4`).set('Authorization', `Bearer ${viewerToken}`)).status,
+      ).toBe(404);
+      expect(
+        (await request(app).get(`/api/productions/${prod.id}/media/ambient.wav`).set('Authorization', `Bearer ${viewerToken}`)).status,
+      ).toBe(404);
+
+      // Downloadable recipe assets still work
+      expect(
+        (await request(app).get(`/api/productions/${prod.id}/media/subtitles.srt`).set('Authorization', `Bearer ${viewerToken}`)).status,
+      ).toBe(200);
+      expect(
+        (await request(app).get(`/api/productions/${prod.id}/media/subtitles.vtt`).set('Authorization', `Bearer ${viewerToken}`)).status,
+      ).toBe(200);
+      expect(
+        (await request(app).get(`/api/productions/${prod.id}/media/scene/1.svg`).set('Authorization', `Bearer ${viewerToken}`)).status,
+      ).toBe(200);
+
+      // Provider registry also reports FFmpeg unavailable honestly
+      const provRes = await request(app).get('/api/providers').set('Authorization', `Bearer ${viewerToken}`);
+      expect(provRes.status).toBe(200);
+      const videoProv = provRes.body.providers.find((p: { id: string }) => p.id === 'video-render-ffmpeg');
+      expect(videoProv.mode).toBe('mock_adapter');
+      expect(videoProv.clientImplemented).toBe(false);
+    } finally {
+      setMediaToolchainOverrideForTests(null);
+    }
+  });
+
+  it('keeps provider reporting truthful even when external API credentials are present', () => {
+    const fakeCredsEnv: NodeJS.ProcessEnv = {
+      YOUTUBE_CLIENT_ID: 'fake-id',
+      YOUTUBE_REFRESH_TOKEN: 'fake-refresh',
+      TIKTOK_ACCESS_TOKEN: 'fake-tiktok',
+      INSTAGRAM_ACCESS_TOKEN: 'fake-ig',
+      FACEBOOK_PAGE_ACCESS_TOKEN: 'fake-fb',
+      X_API_KEY: 'fake-x',
+      ELEVENLABS_API_KEY: 'fake-eleven',
+      OPENAI_API_KEY: 'fake-openai',
+      IMAGE_GEN_API_KEY: 'fake-image',
+    };
+
+    const withCreds = getProviderRegistryStatus(fakeCredsEnv).providers;
+    const withoutCreds = getProviderRegistryStatus({}).providers;
+
+    const unwiredIds = [
+      'audio-voice-adapter',
+      'visual-storyboard-adapter',
+      'publisher-youtube',
+      'publisher-tiktok',
+      'publisher-instagram',
+      'publisher-facebook',
+      'publisher-x',
+    ];
+
+    for (const id of unwiredIds) {
+      const p = withCreds.find((item) => item.id === id);
+      expect(p, `Expected provider ${id}`).toBeDefined();
+      expect(p!.clientImplemented).toBe(false);
+      expect(p!.mode).not.toBe('operational_local');
+      expect(p!.mode).toBe('mock_adapter');
+    }
+
+    for (const id of ['publisher-youtube', 'publisher-tiktok', 'publisher-instagram', 'publisher-facebook', 'publisher-x']) {
+      const p = withoutCreds.find((item) => item.id === id);
+      expect(p, `Expected provider ${id}`).toBeDefined();
+      expect(p!.mode).toBe('awaiting_credentials');
+      expect(p!.clientImplemented).toBe(false);
+    }
   });
 });

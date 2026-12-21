@@ -12,6 +12,7 @@ export const MEDIA_BASE_DIR = path.resolve(os.tmpdir(), 'bob-staging-media');
 export type AspectRatio = '9:16' | '16:9' | '1:1';
 export type WatermarkPosition = 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
 export type BgmPreset = 'suspense-drone' | 'mystery-pulse' | 'warm-drama' | 'calm-doc' | 'survival-tension';
+export type VisualAssemblyMode = 'scene_svg_sequence' | 'placeholder_card' | 'none';
 
 export interface SubtitleCue {
   index: number;
@@ -34,6 +35,17 @@ export interface GenrePalette {
   accent: string;
   text: string;
   ffmpegColor: string;
+}
+
+export interface RenderSceneInput {
+  sceneNumber: number;
+  title: string;
+  durationSeconds: number;
+  location: string;
+  cameraDirection: string;
+  mood: string;
+  captionText: string;
+  visualPrompt: string;
 }
 
 const GENRE_PALETTES: Record<string, GenrePalette> = {
@@ -151,6 +163,8 @@ export function generateStoryboardSvg(input: {
   disclosureLabel: string;
   watermarkText: string;
   aspectRatio: AspectRatio;
+  includeWatermark?: boolean;
+  includeCaptionBox?: boolean;
 }): string {
   const dims =
     input.aspectRatio === '16:9'
@@ -162,6 +176,13 @@ export function generateStoryboardSvg(input: {
   const captionLines = wrapLines(input.captionText || input.visualPrompt, dims.w > 700 ? 48 : 30, 4);
   const promptLines = wrapLines(input.visualPrompt, dims.w > 700 ? 60 : 38, 3);
   const centerY = Math.round(dims.h * 0.44);
+  const showWatermark = input.includeWatermark !== false && Boolean(input.watermarkText.trim());
+  const showCaptionBox = input.includeCaptionBox !== false;
+
+  // Give each scene a distinct subtle geometric motif so frames are visually distinguishable in sequence
+  const cx = Math.round(dims.w * (0.28 + ((input.sceneNumber * 19) % 44) / 100));
+  const cy = Math.round(dims.h * (0.34 + ((input.sceneNumber * 13) % 26) / 100));
+  const radius = Math.round(Math.min(dims.w, dims.h) * (0.16 + ((input.sceneNumber % 3) * 0.05)));
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="${dims.w}" height="${dims.h}" viewBox="0 0 ${dims.w} ${dims.h}">
@@ -172,29 +193,38 @@ export function generateStoryboardSvg(input: {
     </linearGradient>
   </defs>
   <rect width="${dims.w}" height="${dims.h}" fill="url(#bg)" />
-  <rect x="24" y="24" width="${dims.w - 48}" height="${dims.h - 48}" rx="18" fill="none" stroke="${palette.accent}" stroke-opacity="0.35" stroke-width="2" />
-  <rect x="44" y="46" width="210" height="34" rx="6" fill="${palette.accent}" fill-opacity="0.18" />
+  <circle cx="${cx}" cy="${cy}" r="${radius}" fill="${palette.accent}" fill-opacity="0.11" />
+  <rect x="24" y="24" width="${dims.w - 48}" height="${dims.h - 48}" rx="18" fill="none" stroke="${palette.accent}" stroke-opacity="0.38" stroke-width="2" />
+  <rect x="44" y="46" width="230" height="34" rx="6" fill="${palette.accent}" fill-opacity="0.2" />
   <text x="58" y="68" fill="${palette.accent}" font-family="DejaVu Sans, sans-serif" font-size="14" font-weight="bold">SCENE ${input.sceneNumber}/${input.totalScenes} • ${escapeXml(input.genre.toUpperCase().slice(0, 16))}</text>
-  <text x="${dims.w - 44}" y="68" text-anchor="end" fill="${palette.text}" fill-opacity="0.72" font-family="DejaVu Sans, sans-serif" font-size="13">${escapeXml(input.disclosureLabel.slice(0, 28))}</text>
+  <text x="${dims.w - 44}" y="68" text-anchor="end" fill="${palette.text}" fill-opacity="0.78" font-family="DejaVu Sans, sans-serif" font-size="13">${escapeXml(input.disclosureLabel.slice(0, 28))}</text>
   <text x="44" y="122" fill="${palette.text}" font-family="DejaVu Sans, sans-serif" font-size="22" font-weight="bold">${escapeXml(input.storyTitle.slice(0, 38))}</text>
-  <text x="44" y="152" fill="${palette.text}" fill-opacity="0.78" font-family="DejaVu Sans, sans-serif" font-size="14">Location: ${escapeXml(input.location.slice(0, 42))}  |  Mood: ${escapeXml(input.mood.slice(0, 20))}</text>
-  <text x="44" y="176" fill="${palette.accent}" fill-opacity="0.9" font-family="DejaVu Sans, sans-serif" font-size="13">Camera: ${escapeXml(input.cameraDirection.slice(0, 52))}</text>
-  <line x1="44" y1="${centerY - 90}" x2="${dims.w - 44}" y2="${centerY - 90}" stroke="${palette.accent}" stroke-opacity="0.2" stroke-dasharray="6,6" />
-  <text x="${dims.w / 2}" y="${centerY - 40}" text-anchor="middle" fill="${palette.accent}" font-family="DejaVu Sans, sans-serif" font-size="13" letter-spacing="2">STORYBOARD FRAME (SVG PREVIEW — NOT AI RENDERED)</text>
+  <text x="44" y="152" fill="${palette.text}" fill-opacity="0.82" font-family="DejaVu Sans, sans-serif" font-size="14">Location: ${escapeXml(input.location.slice(0, 42))}  |  Mood: ${escapeXml(input.mood.slice(0, 20))}</text>
+  <text x="44" y="176" fill="${palette.accent}" fill-opacity="0.92" font-family="DejaVu Sans, sans-serif" font-size="13">Camera: ${escapeXml(input.cameraDirection.slice(0, 52))}</text>
+  <line x1="44" y1="${centerY - 90}" x2="${dims.w - 44}" y2="${centerY - 90}" stroke="${palette.accent}" stroke-opacity="0.25" stroke-dasharray="6,6" />
+  <text x="${dims.w / 2}" y="${centerY - 40}" text-anchor="middle" fill="${palette.accent}" font-family="DejaVu Sans, sans-serif" font-size="13" letter-spacing="1.5">STORYBOARD PREVIEW (NOT AI-GENERATED)</text>
   ${promptLines
     .map(
       (line, idx) =>
-        `<text x="${dims.w / 2}" y="${centerY + idx * 24}" text-anchor="middle" fill="${palette.text}" fill-opacity="0.88" font-family="DejaVu Sans, sans-serif" font-size="15">${escapeXml(line)}</text>`,
+        `<text x="${dims.w / 2}" y="${centerY + idx * 24}" text-anchor="middle" fill="${palette.text}" fill-opacity="0.9" font-family="DejaVu Sans, sans-serif" font-size="15">${escapeXml(line)}</text>`,
     )
     .join('\n  ')}
-  <rect x="44" y="${dims.h - 210}" width="${dims.w - 88}" height="122" rx="12" fill="#000000" fill-opacity="0.52" />
+  ${
+    showCaptionBox
+      ? `<rect x="44" y="${dims.h - 210}" width="${dims.w - 88}" height="122" rx="12" fill="#000000" fill-opacity="0.54" />
   ${captionLines
     .map(
       (line, idx) =>
         `<text x="${dims.w / 2}" y="${dims.h - 172 + idx * 26}" text-anchor="middle" fill="#ffffff" font-family="DejaVu Sans, sans-serif" font-size="18" font-weight="bold">${escapeXml(line)}</text>`,
     )
-    .join('\n  ')}
-  <text x="${dims.w - 44}" y="${dims.h - 46}" text-anchor="end" fill="${palette.text}" fill-opacity="0.6" font-family="DejaVu Sans, sans-serif" font-size="13" font-weight="bold">${escapeXml(input.watermarkText.slice(0, 40))}</text>
+    .join('\n  ')}`
+      : ''
+  }
+  ${
+    showWatermark
+      ? `<text x="${dims.w - 44}" y="${dims.h - 46}" text-anchor="end" fill="${palette.text}" fill-opacity="0.65" font-family="DejaVu Sans, sans-serif" font-size="13" font-weight="bold">${escapeXml(input.watermarkText.slice(0, 40))}</text>`
+      : ''
+  }
 </svg>`;
 }
 
@@ -216,7 +246,12 @@ export function formatVttTimestamp(seconds: number): string {
 }
 
 export function buildSubtitles(
-  scenes: Array<{ duration_seconds: number; narration: string; dialogue: Array<{ speaker: string; line: string }>; caption_text: string }>,
+  scenes: Array<{
+    duration_seconds: number;
+    narration: string;
+    dialogue: Array<{ speaker: string; line: string }>;
+    caption_text: string;
+  }>,
 ): BuiltSubtitles {
   const cues: SubtitleCue[] = [];
   let cursor = 0;
@@ -325,6 +360,7 @@ export function buildFfmpegRecipe(input: {
   watermarkText: string;
   watermarkPosition: WatermarkPosition;
   durationSeconds: number;
+  sceneCount?: number;
 }): string {
   const dims = getDimensionsForAspectRatio(input.aspectRatio, false);
   const posExpr =
@@ -335,7 +371,8 @@ export function buildFfmpegRecipe(input: {
         : input.watermarkPosition === 'bottom-left'
           ? 'x=36:y=h-th-36'
           : 'x=w-tw-36:y=h-th-36';
-  return `ffmpeg -y -f lavfi -i color=c=0x111827:s=${dims.width}x${dims.height}:d=${input.durationSeconds}:r=24 -i ambient.wav -vf "subtitles=subtitles.srt:force_style='Fontsize=20,Alignment=2,MarginV=80',drawtext=textfile=watermark.txt:${posExpr}:fontsize=24:fontcolor=white@0.65" -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest output.mp4`;
+  const sceneCount = Math.max(1, input.sceneCount ?? 1);
+  return `# 1) Rasterize each scene SVG storyboard slide (${sceneCount} scene(s)) to ${dims.width}x${dims.height} PNG\nffmpeg -y -i scene-1.svg -vf "scale=${dims.width}:${dims.height}" scene-1.png\n# 2) Assemble scene sequence via concat.txt + ambient.wav + burned-in SRT subtitles + watermark\nffmpeg -y -f concat -i concat.txt -i ambient.wav -vf "subtitles=subtitles.srt:force_style='Fontsize=20,Alignment=2,MarginV=80',drawtext=textfile=watermark.txt:${posExpr}:fontsize=24:fontcolor=white@0.65" -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest storyboard-preview.mp4`;
 }
 
 export async function renderMp4Video(input: {
@@ -351,8 +388,19 @@ export async function renderMp4Video(input: {
   watermarkOpacity: number;
   bgmPreset: BgmPreset;
   bgmVolume: number;
+  scenes?: RenderSceneInput[];
 }): Promise<
-  | { ok: true; filePath: string; bytes: number; width: number; height: number; durationSeconds: number }
+  | {
+      ok: true;
+      filePath: string;
+      bytes: number;
+      width: number;
+      height: number;
+      durationSeconds: number;
+      visualAssemblyMode: VisualAssemblyMode;
+      sceneFramesAssembled: number;
+      subtitlesBurnedIn: boolean;
+    }
   | { ok: false; error: string }
 > {
   const toolchain = detectMediaToolchain();
@@ -360,19 +408,27 @@ export async function renderMp4Video(input: {
     return { ok: false, error: 'FFmpeg not available in this runtime.' };
   }
 
-  const dir = await ensureProductionMediaDir(input.productionId);
+  const safeId = sanitizeIdSegment(input.productionId);
+  const dir = await ensureProductionMediaDir(safeId);
   const dims = getDimensionsForAspectRatio(input.aspectRatio, true);
   const palette = getGenrePalette(input.genre);
-  // Keep preview render fast and responsive while preserving full SRT/audio durations in metadata
-  const renderDuration = Math.max(3, Math.min(60, Math.round(input.durationSeconds)));
+  const scenes = Array.isArray(input.scenes) ? input.scenes : [];
+  const rawTotalDuration =
+    scenes.length > 0
+      ? scenes.reduce((sum, s) => sum + Math.max(1, s.durationSeconds), 0)
+      : input.durationSeconds;
+  // Cap preview render duration at 60s for responsive staging exports
+  const renderDuration = Math.max(3, Math.min(60, Math.round(rawTotalDuration)));
+  const durationScale = rawTotalDuration > 60 ? 60 / rawTotalDuration : 1;
+
   const opacity = Math.max(0.1, Math.min(1, input.watermarkOpacity)).toFixed(2);
   const volume = Math.max(0.05, Math.min(1, input.bgmVolume)).toFixed(2);
 
-  const srtPath = resolveSafeMediaPath(sanitizeIdSegment(input.productionId), 'subtitles.srt');
-  const titlePath = resolveSafeMediaPath(sanitizeIdSegment(input.productionId), 'title.txt');
-  const watermarkPath = resolveSafeMediaPath(sanitizeIdSegment(input.productionId), 'watermark.txt');
-  const disclosurePath = resolveSafeMediaPath(sanitizeIdSegment(input.productionId), 'disclosure.txt');
-  const outPath = resolveSafeMediaPath(sanitizeIdSegment(input.productionId), 'render.mp4');
+  const srtPath = resolveSafeMediaPath(safeId, 'subtitles.srt');
+  const titlePath = resolveSafeMediaPath(safeId, 'title.txt');
+  const watermarkPath = resolveSafeMediaPath(safeId, 'watermark.txt');
+  const disclosurePath = resolveSafeMediaPath(safeId, 'disclosure.txt');
+  const outPath = resolveSafeMediaPath(safeId, 'render.mp4');
 
   await Promise.all([
     fs.writeFile(srtPath, input.srtContent, 'utf8'),
@@ -381,14 +437,83 @@ export async function renderMp4Video(input: {
     fs.writeFile(disclosurePath, input.disclosureLabel.slice(0, 48), 'utf8'),
   ]);
 
-  // Ensure ambient WAV exists for this production
   const wavResult = await renderAmbientAudioWav({
-    productionId: input.productionId,
+    productionId: safeId,
     durationSeconds: renderDuration,
     preset: input.bgmPreset,
   });
   if (!wavResult.ok) {
     return { ok: false, error: wavResult.error };
+  }
+
+  // Attempt genuine scene-by-scene SVG storyboard rasterization & concat sequence when librsvg is available
+  let visualAssemblyMode: VisualAssemblyMode = 'placeholder_card';
+  let sceneFramesAssembled = 0;
+  let useConcatSequence = false;
+
+  if (toolchain.librsvgAvailable && scenes.length > 0) {
+    try {
+      const renderedPngNames: Array<{ fileName: string; duration: number }> = [];
+      for (const scene of scenes) {
+        const num = Math.max(1, Math.floor(scene.sceneNumber));
+        const slideSvgName = `render-scene-${num}.svg`;
+        const slidePngName = `render-scene-${num}.png`;
+        const slideSvgPath = resolveSafeMediaPath(safeId, slideSvgName);
+        const svgMarkup = generateStoryboardSvg({
+          sceneNumber: num,
+          totalScenes: scenes.length,
+          storyTitle: input.storyTitle,
+          genre: input.genre,
+          location: scene.location,
+          cameraDirection: scene.cameraDirection,
+          mood: scene.mood,
+          captionText: scene.captionText,
+          visualPrompt: scene.visualPrompt,
+          disclosureLabel: input.disclosureLabel,
+          watermarkText: input.watermarkText,
+          aspectRatio: input.aspectRatio,
+          includeWatermark: false,
+          includeCaptionBox: false,
+        });
+        await fs.writeFile(slideSvgPath, svgMarkup, 'utf8');
+
+        await execFileAsync(
+          toolchain.ffmpegPath,
+          [
+            '-y',
+            '-i',
+            slideSvgName,
+            '-vf',
+            `scale=${dims.width}:${dims.height}:force_original_aspect_ratio=decrease,pad=${dims.width}:${dims.height}:(ow-iw)/2:(oh-ih)/2:color=${palette.ffmpegColor}`,
+            '-frames:v',
+            '1',
+            slidePngName,
+          ],
+          { cwd: dir, timeout: 15_000 },
+        );
+        const scaledDur = Math.max(0.5, Number((scene.durationSeconds * durationScale).toFixed(2)));
+        renderedPngNames.push({ fileName: slidePngName, duration: scaledDur });
+      }
+
+      if (renderedPngNames.length === scenes.length) {
+        const lines: string[] = [];
+        for (const item of renderedPngNames) {
+          lines.push(`file '${item.fileName}'`);
+          lines.push(`duration ${item.duration}`);
+        }
+        // Standard FFmpeg concat rule: repeat last frame so its duration is respected cleanly
+        lines.push(`file '${renderedPngNames[renderedPngNames.length - 1].fileName}'`);
+        const concatPath = resolveSafeMediaPath(safeId, 'concat.txt');
+        await fs.writeFile(concatPath, `${lines.join('\n')}\n`, 'utf8');
+        useConcatSequence = true;
+        visualAssemblyMode = 'scene_svg_sequence';
+        sceneFramesAssembled = renderedPngNames.length;
+      }
+    } catch {
+      useConcatSequence = false;
+      visualAssemblyMode = 'placeholder_card';
+      sceneFramesAssembled = 0;
+    }
   }
 
   const posExpr =
@@ -401,33 +526,51 @@ export async function renderMp4Video(input: {
           : 'x=w-tw-16:y=h-th-16';
 
   const fontArg = toolchain.fontPath ? `:fontfile=${toolchain.fontPath}` : '';
-  const vfParts = [
-    `drawtext=textfile=title.txt${fontArg}:x=(w-text_w)/2:y=h*0.18:fontsize=20:fontcolor=white@0.95`,
-    `drawtext=textfile=disclosure.txt${fontArg}:x=(w-text_w)/2:y=h*0.24:fontsize=11:fontcolor=${palette.accent}@0.9`,
-    `drawtext=textfile=watermark.txt${fontArg}:${posExpr}:fontsize=12:fontcolor=white@${opacity}`,
-  ];
-  if (input.srtContent.trim()) {
+  const vfParts: string[] = [];
+
+  if (!useConcatSequence) {
+    // Transparent fallback card when librsvg/scene SVG assembly is unavailable
+    vfParts.push(
+      `drawtext=textfile=title.txt${fontArg}:x=(w-text_w)/2:y=h*0.18:fontsize=20:fontcolor=white@0.95`,
+      `drawtext=textfile=disclosure.txt${fontArg}:x=(w-text_w)/2:y=h*0.24:fontsize=11:fontcolor=${palette.accent}@0.9`,
+    );
+  }
+  if (input.watermarkText.trim()) {
+    vfParts.push(
+      `drawtext=textfile=watermark.txt${fontArg}:${posExpr}:fontsize=12:fontcolor=white@${opacity}`,
+    );
+  }
+  const subtitlesBurnedIn = Boolean(input.srtContent.trim() && toolchain.subtitlesFilterAvailable);
+  if (subtitlesBurnedIn) {
     vfParts.push(
       `subtitles=subtitles.srt:force_style='Fontsize=13,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=3,Outline=1,Alignment=2,MarginV=48'`,
     );
   }
-  const vf = vfParts.join(',');
+  const vf = vfParts.length > 0 ? vfParts.join(',') : 'null';
+
+  const videoInputArgs = useConcatSequence
+    ? ['-f', 'concat', '-i', 'concat.txt']
+    : [
+        '-f',
+        'lavfi',
+        '-i',
+        `color=c=${palette.ffmpegColor}:s=${dims.width}x${dims.height}:d=${renderDuration}:r=15`,
+      ];
 
   try {
     await execFileAsync(
       toolchain.ffmpegPath,
       [
         '-y',
-        '-f',
-        'lavfi',
-        '-i',
-        `color=c=${palette.ffmpegColor}:s=${dims.width}x${dims.height}:d=${renderDuration}:r=15`,
+        ...videoInputArgs,
         '-i',
         'ambient.wav',
         '-vf',
         vf,
         '-af',
         `volume=${volume}`,
+        '-r',
+        '15',
         '-c:v',
         'libx264',
         '-preset',
@@ -445,7 +588,7 @@ export async function renderMp4Video(input: {
         '+faststart',
         'render.mp4',
       ],
-      { cwd: dir, timeout: 30_000 },
+      { cwd: dir, timeout: 45_000 },
     );
 
     const stat = await fs.stat(outPath);
@@ -456,6 +599,9 @@ export async function renderMp4Video(input: {
       width: dims.width,
       height: dims.height,
       durationSeconds: renderDuration,
+      visualAssemblyMode,
+      sceneFramesAssembled,
+      subtitlesBurnedIn,
     };
   } catch (err) {
     return {

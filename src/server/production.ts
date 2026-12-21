@@ -3,6 +3,7 @@ import { logEvent } from './logger.js';
 import {
   AspectRatio,
   BgmPreset,
+  VisualAssemblyMode,
   WatermarkPosition,
   buildFfmpegRecipe,
   buildSubtitles,
@@ -139,6 +140,11 @@ export interface RenderArtifact {
   mp4_artifact_ready: boolean;
   mp4_size_bytes: number;
   mp4_duration_seconds: number;
+  render_kind: 'storyboard_preview_mp4' | 'package_only';
+  visual_assembly_mode: VisualAssemblyMode;
+  scene_frames_assembled: number;
+  subtitles_burned_in: boolean;
+  is_ai_generated_video: false;
   resolution: string;
   fps: number;
   codec: string;
@@ -571,6 +577,11 @@ export async function createProductionFromStory(
       mp4_artifact_ready: false,
       mp4_size_bytes: 0,
       mp4_duration_seconds: 0,
+      render_kind: 'package_only',
+      visual_assembly_mode: 'none',
+      scene_frames_assembled: 0,
+      subtitles_burned_in: false,
+      is_ai_generated_video: false,
       resolution: `${dims.width}x${dims.height}`,
       fps: 15,
       codec: 'H.264 / AAC',
@@ -592,6 +603,7 @@ export async function createProductionFromStory(
         watermarkText,
         watermarkPosition,
         durationSeconds: script.estimated_duration_seconds,
+        sceneCount: script.scenes.length,
       }),
       error_message: null,
       rendered_at: null,
@@ -718,6 +730,17 @@ export async function updateProductionScript(
   prod.render.subtitles_generated = subs.cues.length > 0;
   prod.render.mp4_artifact_ready = false;
   prod.render.video_file_generated = false;
+  prod.render.render_kind = 'package_only';
+  prod.render.visual_assembly_mode = 'none';
+  prod.render.scene_frames_assembled = 0;
+  prod.render.subtitles_burned_in = false;
+  prod.render.ffmpeg_recipe = buildFfmpegRecipe({
+    aspectRatio: prod.aspect_ratio,
+    watermarkText: prod.render.watermark.text,
+    watermarkPosition: prod.render.watermark.position,
+    durationSeconds: prod.script.estimated_duration_seconds,
+    sceneCount: prod.script.scenes.length,
+  });
 
   invalidateProductionApproval(prod, `Script edited to revision v${prod.script.revision}.`, now);
   prod.updated_at = now;
@@ -955,6 +978,9 @@ export async function renderProductionVideo(
   let videoGenerated = false;
   let mp4Bytes = 0;
   let mp4Duration = 0;
+  let visualAssemblyMode: VisualAssemblyMode = 'none';
+  let sceneFramesAssembled = 0;
+  let subtitlesBurnedIn = false;
   let errorMessage: string | null = null;
   let status: RenderArtifact['status'] = 'package_only';
   let encodingMode: RenderArtifact['encoding_mode'] = 'local_package_only';
@@ -973,11 +999,24 @@ export async function renderProductionVideo(
       watermarkOpacity: watermarkEnabled ? watermarkOpacity : 0,
       bgmPreset,
       bgmVolume,
+      scenes: prod.script.scenes.map((s) => ({
+        sceneNumber: s.scene_number,
+        title: s.title,
+        durationSeconds: s.duration_seconds,
+        location: s.location,
+        cameraDirection: s.camera_direction,
+        mood: s.mood,
+        captionText: s.caption_text,
+        visualPrompt: s.visual_prompt,
+      })),
     });
     if (result.ok) {
       videoGenerated = true;
       mp4Bytes = result.bytes;
       mp4Duration = result.durationSeconds;
+      visualAssemblyMode = result.visualAssemblyMode;
+      sceneFramesAssembled = result.sceneFramesAssembled;
+      subtitlesBurnedIn = result.subtitlesBurnedIn;
       status = 'rendered';
       encodingMode = 'ffmpeg_local_mp4';
     } else {
@@ -997,6 +1036,11 @@ export async function renderProductionVideo(
     mp4_artifact_ready: videoGenerated,
     mp4_size_bytes: mp4Bytes,
     mp4_duration_seconds: mp4Duration,
+    render_kind: videoGenerated ? 'storyboard_preview_mp4' : 'package_only',
+    visual_assembly_mode: visualAssemblyMode,
+    scene_frames_assembled: sceneFramesAssembled,
+    subtitles_burned_in: subtitlesBurnedIn,
+    is_ai_generated_video: false,
     resolution: `${dims.width}x${dims.height}`,
     fps: 15,
     codec: 'H.264 / AAC',
@@ -1018,6 +1062,7 @@ export async function renderProductionVideo(
       watermarkText,
       watermarkPosition,
       durationSeconds: prod.script.estimated_duration_seconds,
+      sceneCount: prod.script.scenes.length,
     }),
     error_message: errorMessage,
     rendered_at: now,
@@ -1030,8 +1075,10 @@ export async function renderProductionVideo(
     level: status === 'failed' ? 'error' : 'info',
     category: 'render',
     message: videoGenerated
-      ? `Rendered real MP4 (${mp4Bytes} bytes, ${mp4Duration}s, ${dims.width}x${dims.height}) with subtitles, ambient audio, and brand watermark.`
-      : `Render package created (mode: ${encodingMode}${errorMessage ? `, error: ${errorMessage}` : ''}).`,
+      ? visualAssemblyMode === 'scene_svg_sequence'
+        ? `Rendered scene-assembled storyboard preview MP4 (${sceneFramesAssembled} SVG scenes, ${mp4Bytes} bytes, ${mp4Duration}s, ${dims.width}x${dims.height}; ambient audio only, no TTS or AI footage).`
+        : `Rendered placeholder-card storyboard preview MP4 (${mp4Bytes} bytes, ${mp4Duration}s, ${dims.width}x${dims.height}; librsvg unavailable for scene assembly, ambient audio only).`
+      : `Render package created without MP4 (mode: ${encodingMode}${errorMessage ? `, error: ${errorMessage}` : ', FFmpeg unavailable'}).`,
     storyId: prod.story_id,
     productionId: prod.id,
     actor: options?.actor ?? null,
@@ -1386,7 +1433,7 @@ export async function runEndToEndProductionPipeline(
     actor: options?.actor,
   });
 
-  options?.onProgress?.('render', 80, 'Rendering MP4 video with subtitles, ambient audio, and brand watermark...');
+  options?.onProgress?.('render', 80, 'Rendering storyboard preview MP4 (or fallback package if FFmpeg is unavailable)...');
   await renderProductionVideo(created.id, {
     aspectRatio: options?.aspectRatio,
     watermarkText: options?.watermarkText,

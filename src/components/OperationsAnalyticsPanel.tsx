@@ -82,6 +82,7 @@ interface ProviderEntry {
   name: string;
   mode: 'operational_local' | 'mock_adapter' | 'awaiting_credentials';
   credentialsConfigured: boolean;
+  clientImplemented?: boolean;
   missingEnvVars: string[];
   description: string;
 }
@@ -848,6 +849,11 @@ export function OperationsAnalyticsPanel({
                     </td>
                     <td className="py-2 text-[11px] text-stone-600">
                       {p.description}
+                      {p.clientImplemented === false && (
+                        <span className="ml-1 inline-block rounded bg-stone-100 px-1 py-0.5 font-mono text-[10px] text-stone-700">
+                          client unwired
+                        </span>
+                      )}
                       {p.missingEnvVars.length > 0 && (
                         <span className="ml-1 font-mono text-[10px] text-stone-500">
                           (env: {p.missingEnvVars.join(', ')})
