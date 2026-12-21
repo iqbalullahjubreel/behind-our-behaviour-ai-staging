@@ -66,6 +66,49 @@ import {
   updateStoryBible,
   updateStoryProject,
 } from './src/server/stories.js';
+import { LogCategory, LogLevel, listLogs, logEvent } from './src/server/logger.js';
+import { getProviderRegistryStatus, getPublishingAdapterStatuses } from './src/server/providers.js';
+import { readMediaBuffer } from './src/server/media.js';
+import {
+  ProductionError,
+  createProductionFromStory,
+  generateAudioProduction,
+  generateVisualStoryboards,
+  getProduction,
+  listProductions,
+  renderProductionVideo,
+  reviewProductionApproval,
+  runEndToEndProductionPipeline,
+  runProductionQC,
+  updateProductionScript,
+} from './src/server/production.js';
+import {
+  PublishingError,
+  confirmManualUpload,
+  createPublishAttempt,
+  listPublishRecords,
+  retryPublishRecord,
+} from './src/server/publishing.js';
+import {
+  AnalyticsError,
+  addAudienceComment,
+  buildAnalyticsSummaryReport,
+  listAnalyticsSnapshots,
+  listAudienceComments,
+  recordAnalyticsSnapshot,
+} from './src/server/analytics.js';
+import {
+  SchedulerError,
+  createWorkflowSchedule,
+  deleteWorkflowSchedule,
+  enqueueWorkflowRun,
+  getWorkflowRun,
+  listWorkflowRuns,
+  listWorkflowSchedules,
+  retryWorkflowRun,
+  triggerScheduleNow,
+  updateWorkflowSchedule,
+} from './src/server/scheduler.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -80,7 +123,7 @@ export function createApp(options?: {
   const { authenticate, requireAuth, requirePermission } = createAuthMiddleware(authProvider);
 
   const app = express();
-  app.use(express.json());
+  app.use(express.json({ limit: '2mb' }));
 
   app.get('/api/auth/session', async (req, res) => {
     const availableTestIdentities =
@@ -141,6 +184,11 @@ export function createApp(options?: {
       }
 
       const issued = await authProvider.issueTestToken(identityId);
+      logEvent({
+        category: 'auth',
+        message: `Signed in as ${issued.user.displayName} (${issued.user.role}).`,
+        actor: { userId: issued.user.id, role: issued.user.role },
+      });
       return res.json({
         authenticated: true,
         provider: authProvider.name,
@@ -163,6 +211,10 @@ export function createApp(options?: {
     const token = extractBearerToken(req);
     if (token && authProvider.revokeToken) {
       await authProvider.revokeToken(token);
+      logEvent({
+        category: 'auth',
+        message: 'Revoked active session token on sign-out.',
+      });
     }
     return res.json({ ok: true, authenticated: false });
   });
@@ -915,6 +967,833 @@ export function createApp(options?: {
         });
       } catch (error) {
         const msg = error instanceof Error ? error.message : 'Failed to update user role';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  // --- Integrated Production Studio API (Stages 4–12) ---
+  app.get('/api/providers', requireAuth, requirePermission('production:read'), (_req, res) => {
+    return res.json(getProviderRegistryStatus());
+  });
+
+  app.get('/api/logs', requireAuth, requirePermission('jobs:read'), (req, res) => {
+    const allowedLevels = new Set(['info', 'warn', 'error']);
+    const allowedCategories = new Set([
+      'research',
+      'story',
+      'script',
+      'audio',
+      'visual',
+      'render',
+      'qc',
+      'approval',
+      'publish',
+      'analytics',
+      'schedule',
+      'job',
+      'auth',
+      'system',
+    ]);
+    const rawLevel = typeof req.query.level === 'string' ? req.query.level.trim().toLowerCase() : '';
+    const rawCategory =
+      typeof req.query.category === 'string' ? req.query.category.trim().toLowerCase() : '';
+    const limitParsed = Number(req.query.limit);
+    const limit =
+      Number.isInteger(limitParsed) && limitParsed >= 1 && limitParsed <= 200
+        ? limitParsed
+        : 100;
+    const logs = listLogs({
+      level: allowedLevels.has(rawLevel) ? (rawLevel as LogLevel) : undefined,
+      category: allowedCategories.has(rawCategory) ? (rawCategory as LogCategory) : undefined,
+      productionId:
+        typeof req.query.productionId === 'string' && req.query.productionId.trim()
+          ? req.query.productionId.trim()
+          : undefined,
+      storyId:
+        typeof req.query.storyId === 'string' && req.query.storyId.trim()
+          ? req.query.storyId.trim()
+          : undefined,
+      jobId:
+        typeof req.query.jobId === 'string' && req.query.jobId.trim()
+          ? req.query.jobId.trim()
+          : undefined,
+      limit,
+    });
+    return res.json({ logs });
+  });
+
+  app.get('/api/productions', requireAuth, requirePermission('production:read'), async (req, res) => {
+    try {
+      const storyId =
+        typeof req.query.storyId === 'string' && req.query.storyId.trim()
+          ? req.query.storyId.trim()
+          : undefined;
+      const productions = await listProductions({ storyId });
+      return res.json({
+        productions,
+        persistence: 'in-memory',
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Failed to list productions';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get(
+    '/api/productions/:productionId',
+    requireAuth,
+    requirePermission('production:read'),
+    async (req, res) => {
+      try {
+        const prod = await getProduction(req.params.productionId);
+        return res.json(prod);
+      } catch (error) {
+        if (error instanceof ProductionError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to load production';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.post('/api/productions', requireAuth, requirePermission('production:write'), async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const storyId = typeof body.storyId === 'string' ? body.storyId.trim() : '';
+      if (!storyId) {
+        return res.status(400).json({ error: 'storyId is required.' });
+      }
+      const actor = req.auth ? { userId: req.auth.user.id, role: req.auth.user.role } : null;
+      const created = await createProductionFromStory(storyId, {
+        episodeId: typeof body.episodeId === 'string' ? body.episodeId : null,
+        aspectRatio: body.aspectRatio,
+        watermarkText: body.watermarkText,
+        watermarkPosition: body.watermarkPosition,
+        actor,
+      });
+      return res.status(201).json(created);
+    } catch (error) {
+      if (error instanceof ProductionError) {
+        return res.status(error.statusCode).json({ error: error.message });
+      }
+      const msg = error instanceof Error ? error.message : 'Failed to create production package';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post(
+    '/api/productions/pipeline',
+    requireAuth,
+    requirePermission('production:write'),
+    async (req, res) => {
+      try {
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const storyId = typeof body.storyId === 'string' ? body.storyId.trim() : '';
+        if (!storyId) {
+          return res.status(400).json({ error: 'storyId is required.' });
+        }
+        const actor = req.auth ? { userId: req.auth.user.id, role: req.auth.user.role } : null;
+        const created = await runEndToEndProductionPipeline(storyId, {
+          episodeId: typeof body.episodeId === 'string' ? body.episodeId : null,
+          aspectRatio: body.aspectRatio,
+          bgmPreset: body.bgmPreset,
+          watermarkText: body.watermarkText,
+          watermarkPosition: body.watermarkPosition,
+          actor,
+        });
+        return res.status(201).json(created);
+      } catch (error) {
+        if (error instanceof ProductionError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Production pipeline failed';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.patch(
+    '/api/productions/:productionId/script',
+    requireAuth,
+    requirePermission('production:write'),
+    async (req, res) => {
+      try {
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const actor = req.auth ? { userId: req.auth.user.id, role: req.auth.user.role } : null;
+        const updated = await updateProductionScript(req.params.productionId, body, actor);
+        return res.json(updated);
+      } catch (error) {
+        if (error instanceof ProductionError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to update script';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.post(
+    '/api/productions/:productionId/audio',
+    requireAuth,
+    requirePermission('production:write'),
+    async (req, res) => {
+      try {
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const actor = req.auth ? { userId: req.auth.user.id, role: req.auth.user.role } : null;
+        const updated = await generateAudioProduction(req.params.productionId, {
+          narratorVoice: body.narratorVoice,
+          bgmPreset: body.bgmPreset,
+          bgmVolume: body.bgmVolume,
+          duckingLevel: body.duckingLevel,
+          actor,
+        });
+        return res.json(updated);
+      } catch (error) {
+        if (error instanceof ProductionError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to generate audio production';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.post(
+    '/api/productions/:productionId/visuals',
+    requireAuth,
+    requirePermission('production:write'),
+    async (req, res) => {
+      try {
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const actor = req.auth ? { userId: req.auth.user.id, role: req.auth.user.role } : null;
+        const updated = await generateVisualStoryboards(req.params.productionId, {
+          aspectRatio: body.aspectRatio,
+          stylePreset: body.stylePreset,
+          actor,
+        });
+        return res.json(updated);
+      } catch (error) {
+        if (error instanceof ProductionError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to generate storyboards';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.post(
+    '/api/productions/:productionId/render',
+    requireAuth,
+    requirePermission('production:write'),
+    async (req, res) => {
+      try {
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const actor = req.auth ? { userId: req.auth.user.id, role: req.auth.user.role } : null;
+        const updated = await renderProductionVideo(req.params.productionId, {
+          aspectRatio: body.aspectRatio,
+          watermarkText: body.watermarkText,
+          watermarkPosition: body.watermarkPosition,
+          watermarkOpacity: body.watermarkOpacity,
+          watermarkEnabled: body.watermarkEnabled,
+          actor,
+        });
+        return res.json(updated);
+      } catch (error) {
+        if (error instanceof ProductionError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to render video';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.post(
+    '/api/productions/:productionId/qc',
+    requireAuth,
+    requirePermission('production:write'),
+    async (req, res) => {
+      try {
+        const actor = req.auth ? { userId: req.auth.user.id, role: req.auth.user.role } : null;
+        const updated = await runProductionQC(req.params.productionId, actor);
+        return res.json(updated);
+      } catch (error) {
+        if (error instanceof ProductionError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to run QC';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.patch(
+    '/api/productions/:productionId/approval',
+    requireAuth,
+    requirePermission('production:write'),
+    async (req, res) => {
+      try {
+        if (!req.auth?.user) {
+          return res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+        }
+        const canApprove = roleHasPermission(req.auth.user.role, 'production:approve');
+        const updated = await reviewProductionApproval(req.params.productionId, {
+          status: req.body?.status,
+          notes: req.body?.notes,
+          actor: { userId: req.auth.user.id, role: req.auth.user.role },
+          canApprove,
+        });
+        return res.json(updated);
+      } catch (error) {
+        if (error instanceof ProductionError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to update production approval';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  // Authenticated confined media downloads & streaming (no tokens in query strings)
+  function sendRangeMedia(
+    req: express.Request,
+    res: express.Response,
+    buffer: Buffer,
+    contentType: string,
+    fileName: string,
+  ) {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Content-Disposition', `inline; filename="${fileName}"`);
+    const range = req.headers.range;
+    if (range) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+      if (!match) {
+        return res.status(416).end();
+      }
+      const total = buffer.length;
+      const start = match[1] ? Number(match[1]) : 0;
+      const end = match[2] ? Math.min(total - 1, Number(match[2])) : total - 1;
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= total) {
+        return res.status(416).end();
+      }
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+      res.setHeader('Content-Length', String(end - start + 1));
+      return res.send(buffer.subarray(start, end + 1));
+    }
+    res.setHeader('Content-Length', String(buffer.length));
+    return res.send(buffer);
+  }
+
+  app.get(
+    '/api/productions/:productionId/media/video.mp4',
+    requireAuth,
+    requirePermission('production:read'),
+    async (req, res) => {
+      try {
+        await getProduction(req.params.productionId);
+        const buf = await readMediaBuffer(req.params.productionId, 'render.mp4');
+        if (!buf) {
+          return res.status(404).json({ error: 'Rendered MP4 file not available yet.' });
+        }
+        return sendRangeMedia(
+          req,
+          res,
+          buf,
+          'video/mp4',
+          `${req.params.productionId.replace(/[^a-zA-Z0-9_-]/g, '')}.mp4`,
+        );
+      } catch (error) {
+        if (error instanceof ProductionError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        return res.status(500).json({ error: 'Failed to read rendered video.' });
+      }
+    },
+  );
+
+  app.get(
+    '/api/productions/:productionId/media/ambient.wav',
+    requireAuth,
+    requirePermission('production:read'),
+    async (req, res) => {
+      try {
+        await getProduction(req.params.productionId);
+        const buf = await readMediaBuffer(req.params.productionId, 'ambient.wav');
+        if (!buf) {
+          return res.status(404).json({ error: 'Ambient WAV audio file not available yet.' });
+        }
+        return sendRangeMedia(
+          req,
+          res,
+          buf,
+          'audio/wav',
+          `${req.params.productionId.replace(/[^a-zA-Z0-9_-]/g, '')}-ambient.wav`,
+        );
+      } catch (error) {
+        if (error instanceof ProductionError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        return res.status(500).json({ error: 'Failed to read ambient audio.' });
+      }
+    },
+  );
+
+  app.get(
+    '/api/productions/:productionId/media/subtitles.srt',
+    requireAuth,
+    requirePermission('production:read'),
+    async (req, res) => {
+      try {
+        const prod = await getProduction(req.params.productionId);
+        const safeName = prod.id.replace(/[^a-zA-Z0-9_-]/g, '');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="${safeName}.srt"`);
+        return res.send(prod.render.srt_content);
+      } catch (error) {
+        if (error instanceof ProductionError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        return res.status(500).json({ error: 'Failed to export SRT subtitles.' });
+      }
+    },
+  );
+
+  app.get(
+    '/api/productions/:productionId/media/subtitles.vtt',
+    requireAuth,
+    requirePermission('production:read'),
+    async (req, res) => {
+      try {
+        const prod = await getProduction(req.params.productionId);
+        const safeName = prod.id.replace(/[^a-zA-Z0-9_-]/g, '');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="${safeName}.vtt"`);
+        return res.send(prod.render.vtt_content);
+      } catch (error) {
+        if (error instanceof ProductionError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        return res.status(500).json({ error: 'Failed to export VTT subtitles.' });
+      }
+    },
+  );
+
+  app.get(
+    '/api/productions/:productionId/media/scene/:sceneNumber.svg',
+    requireAuth,
+    requirePermission('production:read'),
+    async (req, res) => {
+      try {
+        await getProduction(req.params.productionId);
+        const sceneNum = Number(req.params.sceneNumber);
+        if (!Number.isInteger(sceneNum) || sceneNum < 1 || sceneNum > 100) {
+          return res.status(400).json({ error: 'Invalid scene number.' });
+        }
+        const buf = await readMediaBuffer(req.params.productionId, `scene-${sceneNum}.svg`);
+        if (!buf) {
+          return res.status(404).json({ error: 'Storyboard SVG frame not found.' });
+        }
+        const safeName = req.params.productionId.replace(/[^a-zA-Z0-9_-]/g, '');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+        res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="${safeName}-scene-${sceneNum}.svg"`);
+        return res.send(buf);
+      } catch (error) {
+        if (error instanceof ProductionError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        return res.status(500).json({ error: 'Failed to read storyboard SVG.' });
+      }
+    },
+  );
+
+  app.get(
+    '/api/productions/:productionId/media/bundle.json',
+    requireAuth,
+    requirePermission('production:read'),
+    async (req, res) => {
+      try {
+        const prod = await getProduction(req.params.productionId);
+        const safeName = prod.id.replace(/[^a-zA-Z0-9_-]/g, '');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="${safeName}-bundle.json"`);
+        return res.send(
+          JSON.stringify(
+            {
+              exported_at: new Date().toISOString(),
+              brand: 'Behind Our Behaviour',
+              environment: config.appEnv,
+              production: prod,
+            },
+            null,
+            2,
+          ),
+        );
+      } catch (error) {
+        if (error instanceof ProductionError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        return res.status(500).json({ error: 'Failed to export production bundle.' });
+      }
+    },
+  );
+
+  // Stage 10: Multi-platform publishing adapters & manual-upload fallback
+  app.get('/api/publishing', requireAuth, requirePermission('production:read'), (req, res) => {
+    const productionId =
+      typeof req.query.productionId === 'string' && req.query.productionId.trim()
+        ? req.query.productionId.trim()
+        : undefined;
+    const platform =
+      typeof req.query.platform === 'string' && req.query.platform.trim()
+        ? req.query.platform.trim().toLowerCase()
+        : undefined;
+    return res.json({
+      records: listPublishRecords({ productionId, platform }),
+      adapters: getPublishingAdapterStatuses(),
+    });
+  });
+
+  app.post('/api/publishing', requireAuth, requirePermission('publishing:publish'), async (req, res) => {
+    try {
+      if (!req.auth?.user) {
+        return res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+      }
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const productionId = typeof body.productionId === 'string' ? body.productionId.trim() : '';
+      if (!productionId) {
+        return res.status(400).json({ error: 'productionId is required.' });
+      }
+      const record = await createPublishAttempt({
+        productionId,
+        platform: body.platform,
+        mode: body.mode,
+        dryRun: body.dryRun,
+        caption: body.caption,
+        hashtags: body.hashtags,
+        actor: { userId: req.auth.user.id, role: req.auth.user.role },
+        canPublish: roleHasPermission(req.auth.user.role, 'publishing:publish'),
+      });
+      return res.status(201).json(record);
+    } catch (error) {
+      if (error instanceof PublishingError) {
+        return res.status(error.statusCode).json({ error: error.message });
+      }
+      const msg = error instanceof Error ? error.message : 'Failed to create publish record';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  app.patch(
+    '/api/publishing/:publishId/confirm',
+    requireAuth,
+    requirePermission('publishing:publish'),
+    async (req, res) => {
+      try {
+        if (!req.auth?.user) {
+          return res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+        }
+        const record = await confirmManualUpload(req.params.publishId, {
+          publishedUrl: req.body?.publishedUrl,
+          actor: { userId: req.auth.user.id, role: req.auth.user.role },
+          canPublish: roleHasPermission(req.auth.user.role, 'publishing:publish'),
+        });
+        return res.json(record);
+      } catch (error) {
+        if (error instanceof PublishingError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to confirm manual upload';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.post(
+    '/api/publishing/:publishId/retry',
+    requireAuth,
+    requirePermission('publishing:publish'),
+    async (req, res) => {
+      try {
+        if (!req.auth?.user) {
+          return res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+        }
+        const record = await retryPublishRecord(req.params.publishId, {
+          actor: { userId: req.auth.user.id, role: req.auth.user.role },
+          canPublish: roleHasPermission(req.auth.user.role, 'publishing:publish'),
+        });
+        return res.json(record);
+      } catch (error) {
+        if (error instanceof PublishingError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to retry publish record';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  // Stage 11: Analytics collection & audience feedback analysis
+  app.get('/api/analytics', requireAuth, requirePermission('analytics:read'), (_req, res) => {
+    return res.json({
+      summary: buildAnalyticsSummaryReport(),
+      snapshots: listAnalyticsSnapshots(),
+      comments: listAudienceComments(),
+    });
+  });
+
+  app.post(
+    '/api/analytics/snapshots',
+    requireAuth,
+    requirePermission('analytics:write'),
+    (req, res) => {
+      try {
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const snapshot = recordAnalyticsSnapshot({
+          ...body,
+          source: 'manual_entry',
+        });
+        return res.status(201).json(snapshot);
+      } catch (error) {
+        if (error instanceof AnalyticsError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to record analytics snapshot';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.post(
+    '/api/analytics/import',
+    requireAuth,
+    requirePermission('analytics:write'),
+    (req, res) => {
+      try {
+        const items = Array.isArray(req.body?.snapshots)
+          ? req.body.snapshots
+          : Array.isArray(req.body)
+            ? req.body
+            : null;
+        if (!items || items.length === 0) {
+          return res.status(400).json({ error: 'Provide a non-empty array of analytics snapshots.' });
+        }
+        if (items.length > 100) {
+          return res.status(400).json({ error: 'Maximum 100 snapshots per import batch.' });
+        }
+        const imported = items.map((entry: Record<string, unknown>) =>
+          recordAnalyticsSnapshot({
+            ...entry,
+            platform: entry?.platform,
+            views: entry?.views,
+            source: 'json_import',
+          }),
+        );
+        return res.status(201).json({
+          importedCount: imported.length,
+          snapshots: imported,
+          summary: buildAnalyticsSummaryReport(),
+        });
+      } catch (error) {
+        if (error instanceof AnalyticsError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to import analytics batch';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.post(
+    '/api/analytics/comments',
+    requireAuth,
+    requirePermission('analytics:write'),
+    (req, res) => {
+      try {
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const entry = addAudienceComment({
+          snapshotId: body.snapshotId,
+          storyId: body.storyId,
+          platform: body.platform,
+          authorLabel: body.authorLabel,
+          text: body.text,
+        });
+        return res.status(201).json(entry);
+      } catch (error) {
+        if (error instanceof AnalyticsError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to analyze audience comment';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  // Stage 12: Workflow runs, scheduling, retries & recovery
+  app.get('/api/workflows/runs', requireAuth, requirePermission('jobs:read'), (req, res) => {
+    const parsed = Number(req.query.limit);
+    const limit = Number.isInteger(parsed) && parsed >= 1 && parsed <= 100 ? parsed : 30;
+    return res.json({ runs: listWorkflowRuns(limit) });
+  });
+
+  app.get('/api/workflows/runs/:runId', requireAuth, requirePermission('jobs:read'), (req, res) => {
+    const run = getWorkflowRun(req.params.runId);
+    if (!run) {
+      return res.status(404).json({ error: 'Workflow run not found.' });
+    }
+    return res.json(run);
+  });
+
+  app.post('/api/workflows/runs', requireAuth, requirePermission('jobs:create'), async (req, res) => {
+    try {
+      if (!req.auth?.user) {
+        return res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+      }
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const run = await enqueueWorkflowRun({
+        action: body.action,
+        targetId: body.targetId ?? body.storyId ?? body.contentId,
+        maxRetries: body.maxRetries,
+        options: body.options,
+        actor: { userId: req.auth.user.id, role: req.auth.user.role },
+      });
+      return res.status(202).json(run);
+    } catch (error) {
+      if (error instanceof SchedulerError) {
+        return res.status(error.statusCode).json({ error: error.message });
+      }
+      const msg = error instanceof Error ? error.message : 'Failed to enqueue workflow run';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post(
+    '/api/workflows/runs/:runId/retry',
+    requireAuth,
+    requirePermission('jobs:create'),
+    async (req, res) => {
+      try {
+        if (!req.auth?.user) {
+          return res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+        }
+        const run = await retryWorkflowRun(req.params.runId, {
+          userId: req.auth.user.id,
+          role: req.auth.user.role,
+        });
+        return res.status(202).json(run);
+      } catch (error) {
+        if (error instanceof SchedulerError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to retry workflow run';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.get('/api/schedules', requireAuth, requirePermission('jobs:read'), (_req, res) => {
+    return res.json({ schedules: listWorkflowSchedules() });
+  });
+
+  app.post('/api/schedules', requireAuth, requirePermission('schedules:manage'), (req, res) => {
+    try {
+      if (!req.auth?.user) {
+        return res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+      }
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const schedule = createWorkflowSchedule({
+        name: body.name,
+        action: body.action,
+        targetId: body.targetId,
+        intervalMinutes: body.intervalMinutes,
+        scheduledFor: body.scheduledFor,
+        maxRetries: body.maxRetries,
+        options: body.options,
+        actor: { userId: req.auth.user.id, role: req.auth.user.role },
+      });
+      return res.status(201).json(schedule);
+    } catch (error) {
+      if (error instanceof SchedulerError) {
+        return res.status(error.statusCode).json({ error: error.message });
+      }
+      const msg = error instanceof Error ? error.message : 'Failed to create schedule';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  app.patch(
+    '/api/schedules/:scheduleId',
+    requireAuth,
+    requirePermission('schedules:manage'),
+    (req, res) => {
+      try {
+        if (!req.auth?.user) {
+          return res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+        }
+        const schedule = updateWorkflowSchedule(
+          req.params.scheduleId,
+          req.body && typeof req.body === 'object' ? req.body : {},
+          { userId: req.auth.user.id, role: req.auth.user.role },
+        );
+        return res.json(schedule);
+      } catch (error) {
+        if (error instanceof SchedulerError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to update schedule';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.delete(
+    '/api/schedules/:scheduleId',
+    requireAuth,
+    requirePermission('schedules:manage'),
+    (req, res) => {
+      if (!req.auth?.user) {
+        return res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+      }
+      const deleted = deleteWorkflowSchedule(req.params.scheduleId, {
+        userId: req.auth.user.id,
+        role: req.auth.user.role,
+      });
+      if (!deleted) {
+        return res.status(404).json({ error: 'Schedule not found.' });
+      }
+      return res.json({ ok: true });
+    },
+  );
+
+  app.post(
+    '/api/schedules/:scheduleId/trigger',
+    requireAuth,
+    requirePermission('schedules:manage'),
+    async (req, res) => {
+      try {
+        if (!req.auth?.user) {
+          return res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+        }
+        const run = await triggerScheduleNow(req.params.scheduleId, {
+          userId: req.auth.user.id,
+          role: req.auth.user.role,
+        });
+        return res.status(202).json(run);
+      } catch (error) {
+        if (error instanceof SchedulerError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to trigger schedule';
         return res.status(500).json({ error: msg });
       }
     },

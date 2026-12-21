@@ -2,8 +2,10 @@ import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 're
 import {
   Activity,
   AlertTriangle,
+  BarChart3,
   BookOpen,
   CheckCircle2,
+  Clapperboard,
   ClipboardCheck,
   Clock,
   ExternalLink,
@@ -25,9 +27,12 @@ import {
 } from 'lucide-react';
 import { DossierPanel } from './components/DossierPanel';
 import { StoryStudioPanel } from './components/StoryStudioPanel';
+import { ProductionStudioPanel } from './components/ProductionStudioPanel';
+import { OperationsAnalyticsPanel } from './components/OperationsAnalyticsPanel';
 
 type ScreeningStatus = 'pending' | 'relevant' | 'uncertain' | 'irrelevant';
 type UserRole = 'ADMIN' | 'RESEARCHER' | 'VIEWER';
+type WorkspaceTab = 'research' | 'stories' | 'production' | 'ops';
 
 type Permission =
   | 'research:read'
@@ -38,6 +43,13 @@ type Permission =
   | 'stories:read'
   | 'stories:write'
   | 'stories:approve'
+  | 'production:read'
+  | 'production:write'
+  | 'production:approve'
+  | 'publishing:publish'
+  | 'analytics:read'
+  | 'analytics:write'
+  | 'schedules:manage'
   | 'admin:read'
   | 'admin:users:manage';
 
@@ -212,6 +224,8 @@ export default function App() {
   const [loadingJobs, setLoadingJobs] = useState<boolean>(false);
   const [queuingStage, setQueuingStage] = useState<PipelineStage | null>(null);
   const activeJobIdsRef = useRef<Set<string>>(new Set());
+  const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>('research');
+  const [opsRefreshSignal, setOpsRefreshSignal] = useState<number>(0);
 
   const clearAuthenticatedSession = useCallback((notice?: string) => {
     authTokenRef.current = null;
@@ -293,6 +307,11 @@ export default function App() {
   const canCreateJobs = hasPermission('jobs:create');
   const canWriteStories = hasPermission('stories:write');
   const canApproveStories = hasPermission('stories:approve');
+  const canWriteProduction = hasPermission('production:write');
+  const canApproveProduction = hasPermission('production:approve');
+  const canPublish = hasPermission('publishing:publish');
+  const canWriteAnalytics = hasPermission('analytics:write');
+  const canManageSchedules = hasPermission('schedules:manage');
   const canManageAdmin = hasPermission('admin:users:manage');
   const isViewerOnly = Boolean(session?.authenticated && session.user?.role === 'VIEWER');
 
@@ -828,7 +847,7 @@ export default function App() {
                 Behind Our Behaviour
               </h1>
               <p className="mt-0.5 text-sm text-stone-600">
-                Automated psychology and human behaviour academic research pipeline
+                AI storytelling production studio — mystery, suspense, drama, thrillers, documented real stories, and original fiction
               </p>
             </div>
 
@@ -892,6 +911,34 @@ export default function App() {
               </form>
             )}
           </div>
+
+          <nav
+            aria-label="Studio workspace navigation"
+            className="-mx-6 flex overflow-x-auto border-t border-stone-100 px-6 pt-2"
+          >
+            {(
+              [
+                { id: 'research', label: '1–2. Research & Dossiers', icon: <BookOpen className="h-3.5 w-3.5" /> },
+                { id: 'stories', label: '3. Story Studio', icon: <Sparkles className="h-3.5 w-3.5" /> },
+                { id: 'production', label: '4–10. Production Studio', icon: <Clapperboard className="h-3.5 w-3.5" /> },
+                { id: 'ops', label: '11–12. Analytics & Ops', icon: <BarChart3 className="h-3.5 w-3.5" /> },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setWorkspaceTab(tab.id)}
+                className={`inline-flex shrink-0 items-center gap-1.5 border-b-2 px-3.5 py-2.5 text-xs font-medium transition ${
+                  workspaceTab === tab.id
+                    ? 'border-stone-900 text-stone-900'
+                    : 'border-transparent text-stone-500 hover:text-stone-800'
+                }`}
+              >
+                {tab.icon}
+                {tab.label}
+              </button>
+            ))}
+          </nav>
         </div>
       </header>
 
@@ -930,6 +977,8 @@ export default function App() {
           </div>
         )}
 
+        {workspaceTab === 'research' && (
+          <>
         {/* Topic Selector & Overview */}
         <section className="rounded-lg border border-stone-200 bg-white p-5">
           <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
@@ -1381,8 +1430,10 @@ export default function App() {
             setErrorMessage(message);
           }}
         />
+          </>
+        )}
 
-        {/* Story Intelligence Studio (Stage 1H) */}
+        {workspaceTab === 'stories' && (
         <StoryStudioPanel
           canWrite={canWriteStories}
           canApprove={canApproveStories}
@@ -1397,8 +1448,51 @@ export default function App() {
             setErrorMessage(message);
           }}
         />
+        )}
+
+        {workspaceTab === 'production' && (
+        <ProductionStudioPanel
+          canWrite={canWriteProduction}
+          canApprove={canApproveProduction}
+          canPublish={canPublish}
+          apiFetch={apiFetch}
+          onNotice={(message, tone = 'success') => {
+            setErrorMessage(null);
+            setStageWarnings([]);
+            setStageSummaryTone(tone);
+            setStageSummary(message);
+          }}
+          onError={(message) => {
+            setErrorMessage(message);
+          }}
+          onWorkflowQueued={() => {
+            setOpsRefreshSignal((n) => n + 1);
+            setWorkspaceTab('ops');
+          }}
+        />
+        )}
+
+        {workspaceTab === 'ops' && (
+        <OperationsAnalyticsPanel
+          canWriteAnalytics={canWriteAnalytics}
+          canCreateJobs={canCreateJobs}
+          canManageSchedules={canManageSchedules}
+          apiFetch={apiFetch}
+          refreshSignal={opsRefreshSignal}
+          onNotice={(message, tone = 'success') => {
+            setErrorMessage(null);
+            setStageWarnings([]);
+            setStageSummaryTone(tone);
+            setStageSummary(message);
+          }}
+          onError={(message) => {
+            setErrorMessage(message);
+          }}
+        />
+        )}
 
         {/* Papers List */}
+        {workspaceTab === 'research' && (
         <section className="rounded-lg border border-stone-200 bg-white">
           <div className="flex flex-col gap-3 border-b border-stone-200 p-4 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex flex-wrap items-center gap-1.5">
@@ -1544,6 +1638,7 @@ export default function App() {
             </ul>
           )}
         </section>
+        )}
       </main>
     </div>
   );

@@ -14,6 +14,13 @@ export type Permission =
   | 'stories:read'
   | 'stories:write'
   | 'stories:approve'
+  | 'production:read'
+  | 'production:write'
+  | 'production:approve'
+  | 'publishing:publish'
+  | 'analytics:read'
+  | 'analytics:write'
+  | 'schedules:manage'
   | 'admin:read'
   | 'admin:users:manage';
 
@@ -27,6 +34,13 @@ export const ROLE_PERMISSIONS: Record<UserRole, readonly Permission[]> = {
     'stories:read',
     'stories:write',
     'stories:approve',
+    'production:read',
+    'production:write',
+    'production:approve',
+    'publishing:publish',
+    'analytics:read',
+    'analytics:write',
+    'schedules:manage',
     'admin:read',
     'admin:users:manage',
   ],
@@ -38,8 +52,12 @@ export const ROLE_PERMISSIONS: Record<UserRole, readonly Permission[]> = {
     'jobs:create',
     'stories:read',
     'stories:write',
+    'production:read',
+    'production:write',
+    'analytics:read',
+    'analytics:write',
   ],
-  VIEWER: ['research:read', 'jobs:read', 'stories:read'],
+  VIEWER: ['research:read', 'jobs:read', 'stories:read', 'production:read', 'analytics:read'],
 };
 
 export function getPermissionsForRole(role: UserRole): Permission[] {
