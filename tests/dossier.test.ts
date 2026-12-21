@@ -452,4 +452,177 @@ describe('Stage 1G — Research Dossier API & Engine', () => {
       .send({ contentId: 'missing-content-id' });
     expect(badContent.status).toBe(404);
   });
+
+  it('does not classify background, objective, or methodology sentences as reported findings, and classifies genuine result excerpts accurately', async () => {
+    const topic = await store.createQueueTopic('Abstract Sentence Classification', 'procrastination');
+
+    await store.saveSource({
+      content_id: topic.id,
+      source_provider: 'openalex',
+      source_type: 'journal-article',
+      title: 'Structured study of academic procrastination and stress',
+      authors: ['C. Reviewer'],
+      publication_year: 2024,
+      publication_name: 'Journal of Behavioural Research',
+      doi: '10.1000/classification-test-1',
+      source_url: 'https://doi.org/10.1000/classification-test-1',
+      evidence_note: 'regression test',
+      source_metadata: {
+        abstract:
+          'Procrastination is a common behavioural challenge among university students. ' +
+          'The aim of this study was to evaluate whether emotion regulation training reduces procrastination and stress. ' +
+          'We recruited 180 undergraduates who completed a self-report questionnaire across two weeks. ' +
+          'Results: Emotion regulation training significantly reduced procrastination and was associated with lower stress at follow-up. ' +
+          'Further context on campus scheduling remained mixed across cohorts.',
+      },
+    });
+
+    const res = await request(app)
+      .post('/api/dossiers')
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({ contentId: topic.id, profileId: 'procrastination' });
+
+    expect(res.status).toBe(201);
+    const dossier = res.body as ResearchDossier;
+
+    // Background sentence must NOT be reported_finding
+    const background = dossier.findings.find((f) =>
+      f.excerpt.includes('common behavioural challenge'),
+    );
+    expect(background).toBeDefined();
+    expect(background?.claim_type).toBe('unclassified_abstract_excerpt');
+    expect(background?.excerpt_category).toBe('background_or_context');
+    expect(background?.verification_status).toBe('human_review_required');
+
+    // Objective sentence mentioning target outcome must NOT be reported_finding
+    const objective = dossier.findings.find((f) =>
+      f.excerpt.includes('The aim of this study was to evaluate'),
+    );
+    expect(objective).toBeDefined();
+    expect(objective?.claim_type).toBe('unclassified_abstract_excerpt');
+    expect(objective?.excerpt_category).toBe('objective_or_aim');
+    expect(objective?.verification_status).toBe('human_review_required');
+
+    // Methodology sentence must NOT be reported_finding
+    const methodSentence = dossier.findings.find((f) =>
+      f.excerpt.includes('We recruited 180 undergraduates'),
+    );
+    expect(methodSentence).toBeDefined();
+    expect(methodSentence?.claim_type).toBe('unclassified_abstract_excerpt');
+    expect(methodSentence?.excerpt_category).toBe('methodology');
+    expect(methodSentence?.verification_status).toBe('human_review_required');
+
+    // Genuine result excerpt (even as the 4th sentence!) MUST be classified as reported_finding
+    const resultSentence = dossier.findings.find((f) =>
+      f.excerpt.includes('Results: Emotion regulation training significantly reduced'),
+    );
+    expect(resultSentence).toBeDefined();
+    expect(resultSentence?.claim_type).toBe('reported_finding');
+    expect(resultSentence?.excerpt_category).toBe('result_candidate');
+    expect(resultSentence?.verification_status).toBe('verified_source_excerpt');
+
+    // Ambiguous trailing sentence preserved for human review, NOT reported_finding
+    const ambiguous = dossier.findings.find((f) =>
+      f.excerpt.includes('campus scheduling remained mixed'),
+    );
+    expect(ambiguous).toBeDefined();
+    expect(ambiguous?.claim_type).toBe('unclassified_abstract_excerpt');
+    expect(ambiguous?.verification_status).toBe('human_review_required');
+
+    // Counts distinguish reported findings from unclassified excerpts
+    expect(dossier.counts.findings_count).toBe(1);
+    expect(dossier.counts.unclassified_excerpts_count).toBe(4);
+    expect(dossier.traceability.all_supported_claims_have_references).toBe(true);
+  });
+
+  it('never labels interpretations as verified_source_excerpt and preserves title_only_evidence separation', async () => {
+    const res = await request(app)
+      .post('/api/dossiers')
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({ contentId: DEFAULT_CONTENT_ID });
+
+    expect(res.status).toBe(201);
+    const dossier = res.body as ResearchDossier;
+
+    // Every interpretation must require human review and never claim verified_source_excerpt
+    expect(dossier.interpretations.length).toBeGreaterThan(0);
+    for (const interp of dossier.interpretations) {
+      expect(interp.verification_status).toBe('human_review_required');
+      expect(interp.verification_status).not.toBe('verified_source_excerpt');
+      expect(interp.reference_ids.length).toBeGreaterThan(0);
+      expect(interp.supporting_paper_ids.length).toBeGreaterThan(0);
+    }
+
+    // Missing-abstract papers are title_only_evidence, NOT reported_finding
+    const titleOnlyItems = dossier.findings.filter(
+      (f) => f.verification_status === 'title_only',
+    );
+    expect(titleOnlyItems).toHaveLength(3);
+    for (const item of titleOnlyItems) {
+      expect(item.claim_type).toBe('title_only_evidence');
+      expect(item.excerpt_category).toBe('title_only');
+    }
+    expect(dossier.counts.title_only_records_count).toBe(3);
+
+    // Tice & Baumeister sentence 2 ("reflects self-regulation failure...") is NOT assumed to be an empirical finding
+    const conceptualSentence = dossier.findings.find((f) =>
+      f.excerpt.includes('reflects self-regulation failure'),
+    );
+    expect(conceptualSentence).toBeDefined();
+    expect(conceptualSentence?.claim_type).toBe('unclassified_abstract_excerpt');
+    expect(conceptualSentence?.verification_status).toBe('human_review_required');
+  });
+
+  it('reports keyword-overlap claim checks as preliminary screening only, never scientific verification', async () => {
+    const res = await request(app)
+      .post('/api/dossiers')
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({
+        contentId: DEFAULT_CONTENT_ID,
+        claimsToValidate: [
+          {
+            // Deliberately inverted claim with high keyword overlap!
+            text: 'College students who procrastinate always achieve higher grades and lower stress overall.',
+            supportingPaperIds: ['paper-tice-baumeister-1997'],
+          },
+          {
+            text: 'Unrelated astrophysics claim.',
+            supportingPaperIds: ['paper-tice-baumeister-1997'],
+          },
+        ],
+      });
+
+    expect(res.status).toBe(201);
+    const dossier = res.body as ResearchDossier;
+
+    expect(dossier.claim_validation_results).toHaveLength(2);
+    expect(dossier.traceability.validation_method).toBe(
+      'preliminary_lexical_screening_not_semantic_verification',
+    );
+
+    const overlappingClaim = dossier.claim_validation_results.find((r) =>
+      r.claim_text.includes('higher grades and lower stress overall'),
+    );
+    expect(overlappingClaim).toBeDefined();
+    expect(overlappingClaim?.status).toBe('preliminary_lexical_match_requires_human_review');
+    expect(overlappingClaim?.check_method).toBe('preliminary_lexical_screening');
+    expect(overlappingClaim?.scientifically_verified).toBe(false);
+    expect(overlappingClaim?.requires_human_verification).toBe(true);
+    expect(overlappingClaim?.matched_terms.length).toBeGreaterThanOrEqual(2);
+    expect(overlappingClaim?.reason).toMatch(/does NOT prove scientific support/i);
+
+    const unsupported = dossier.claim_validation_results.find((r) =>
+      r.claim_text.includes('Unrelated astrophysics'),
+    );
+    expect(unsupported?.status).toBe('flagged_unsupported');
+    expect(unsupported?.scientifically_verified).toBe(false);
+    expect(unsupported?.requires_human_verification).toBe(true);
+
+    expect(dossier.traceability.preliminary_lexical_matches).toBe(1);
+    expect(dossier.traceability.flagged_unsupported_claims).toBe(1);
+    expect(dossier.unsupported_claims).toHaveLength(1);
+    expect(
+      dossier.evidence_gaps.some((g) => g.id === 'G-lexical-human-review'),
+    ).toBe(true);
+  });
 });

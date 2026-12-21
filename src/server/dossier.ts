@@ -21,9 +21,25 @@ export type EvidenceQualityRating =
   | 'insufficient'
   | 'preliminary_abstract_only'
   | 'limited_mixed';
-export type ClaimType = 'reported_finding' | 'interpretation' | 'story_hypothesis';
-export type VerificationStatus = 'verified_source_excerpt' | 'title_only' | 'flagged_unsupported';
+export type ClaimType =
+  | 'reported_finding'
+  | 'unclassified_abstract_excerpt'
+  | 'title_only_evidence'
+  | 'interpretation'
+  | 'story_hypothesis';
+export type VerificationStatus =
+  | 'verified_source_excerpt'
+  | 'human_review_required'
+  | 'title_only'
+  | 'flagged_unsupported';
 export type EvidenceScope = 'abstract_excerpt' | 'title_only';
+export type ExcerptCategory =
+  | 'result_candidate'
+  | 'background_or_context'
+  | 'objective_or_aim'
+  | 'methodology'
+  | 'unclassified'
+  | 'title_only';
 
 export interface DossierActor {
   userId: string;
@@ -51,7 +67,9 @@ export interface DossierReference {
 
 export interface DossierFinding {
   id: string;
-  claim_type: 'reported_finding';
+  claim_type: 'reported_finding' | 'unclassified_abstract_excerpt' | 'title_only_evidence';
+  excerpt_category: ExcerptCategory;
+  classification_reason: string;
   verification_status: VerificationStatus;
   source_scope: EvidenceScope;
   statement: string;
@@ -65,7 +83,7 @@ export interface DossierFinding {
 export interface DossierInterpretation {
   id: string;
   claim_type: 'interpretation';
-  verification_status: VerificationStatus;
+  verification_status: 'human_review_required';
   concept_key: string;
   statement: string;
   supporting_paper_ids: string[];
@@ -149,14 +167,32 @@ export interface UnsupportedClaimFlag {
   claim_text: string;
   cited_paper_ids: string[];
   status: 'flagged_unsupported';
+  check_method: 'preliminary_lexical_screening';
+  scientifically_verified: false;
+  requires_human_verification: true;
+  reason: string;
+}
+
+export interface ClaimValidationResult {
+  id: string;
+  claim_text: string;
+  cited_paper_ids: string[];
+  status: 'flagged_unsupported' | 'preliminary_lexical_match_requires_human_review';
+  check_method: 'preliminary_lexical_screening';
+  scientifically_verified: false;
+  requires_human_verification: true;
+  matched_terms: string[];
   reason: string;
 }
 
 export interface DossierTraceabilitySummary {
   total_claims_checked: number;
   verified_claims: number;
+  human_review_required_claims: number;
   title_only_claims: number;
+  preliminary_lexical_matches: number;
   flagged_unsupported_claims: number;
+  validation_method: 'preliminary_lexical_screening_not_semantic_verification';
   all_supported_claims_have_references: boolean;
 }
 
@@ -170,6 +206,8 @@ export interface DossierCounts {
   papers_missing_abstract: number;
   papers_short_abstract: number;
   findings_count: number;
+  unclassified_excerpts_count: number;
+  title_only_records_count: number;
   methods_documented_count: number;
   limitations_documented_count: number;
   agreements_count: number;
@@ -212,6 +250,7 @@ export interface ResearchDossier {
   story_angles: DossierStoryAngle[];
   evidence_gaps: DossierEvidenceGap[];
   unsupported_claims: UnsupportedClaimFlag[];
+  claim_validation_results: ClaimValidationResult[];
   traceability: DossierTraceabilitySummary;
 }
 
@@ -275,6 +314,113 @@ const POSITIVE_DIRECTION_PATTERN =
 
 const NEGATIVE_DIRECTION_PATTERN =
   /\b(?:increas(?:e|es|ed|ing)|worsen(?:s|ed|ing)?|higher|greater|impair(?:s|ed|ment)?|harmful|no effect|no significant|failed to)\b/i;
+
+const OBJECTIVE_OR_AIM_PATTERN =
+  /^(?:this|the|our|present)\s+(?:study|paper|article|review|research|investigation|trial|meta[-\s]?analysis)\s+(?:aim(?:s|ed)?|seek(?:s|ed)?|sought|intend(?:s|ed)?|attempt(?:s|ed)?|examine(?:s|d)?|investigate(?:s|d)?|explore(?:s|d)?|test(?:s|ed)?|evaluate(?:s|d)?|assess(?:es|ed)?|review(?:s|ed)?|synthesi[sz]e(?:s|d)?|compar(?:e|es|ed))\b|\b(?:the\s+(?:aim|purpose|objective|goal)\s+of\s+(?:this|the|our)\b|\bwe\s+(?:aim(?:ed)?|seek|sought|examine(?:d)?|investigate(?:d)?|explore(?:d)?|propose(?:d)?)\s+to\b|\bdesigned\s+to\s+(?:test|evaluate|assess|examine|investigate|measure|compare)\b)/i;
+
+const METHODOLOGY_SENTENCE_PATTERN =
+  /\b(?:we\s+(?:recruited|collected|administered|conducted|sampled|measured|analyzed|analysed|used|randomly\s+assigned|surveyed|interviewed|enrolled)|participants?\s+(?:were|completed|consisted|ranged|filled\s+out)|data\s+were\s+(?:collected|analyzed|analysed|obtained|gathered)|using\s+(?:a|an|the)?\s*(?:survey|questionnaire|self-report|randomi[sz]ed|longitudinal|cross-sectional|experimental|interview|meta-analytic)|sample\s+(?:of|size|consisted|included)|was\s+conducted\s+(?:with|among|across|over)|were\s+(?:recruited|administered|randomly\s+assigned|assessed|evaluated\s+using))\b/i;
+
+const EXPLICIT_RESULT_FINDING_PATTERN =
+  /\b(?:(?:results?|findings?|analyses?|analysis|data|evidence|study|trial|review|meta[-\s]?analysis)\s+(?:show(?:s|ed)?|indicat(?:e|es|ed)|suggest(?:s|ed)?|demonstrat(?:e|es|ed)|reveal(?:s|ed)?|support(?:s|ed)?|confirm(?:s|ed)?|found)|found\s+that|showed\s+that|revealed\s+that|indicated\s+that|demonstrated\s+that|conclud(?:e|ed|es)\s+that|statistically\s+significant|significantly\s+(?:higher|lower|greater|less|reduced|increased|decreased|improved|worse|better|associated|correlated|predicted|outperformed)|no\s+significant\s+(?:effect|difference|association|relationship)|effect\s+size|odds\s+ratio|associated\s+with|correlated\s+with|predicted\s+(?:lower|higher|greater|reduced|increased|worse|better)|(?:experience|experienced|report|reported|exhibit|exhibited)\s+[^.;]{0,80}\b(?:lower|higher|greater|less|more|worse|better|reduced|increased|decreased|improved)|(?:training|intervention|therapy|program(?:me)?|treatment|emotion\s+regulation|avoidance|procrastination|stress|anxiety|habit)\s+[^.;]{0,50}\b(?:reduces?|reduced|decreases?|decreased|increases?|increased|improves?|improved|lowers?|lowered|enhances?|enhanced|impairs?|impaired|worsens?|worsened))\b/i;
+
+const BACKGROUND_CONTEXT_PATTERN =
+  /^(?:background\s*:|context\s*:|introduction\s*:)|\b(?:is\s+(?:a\s+)?(?:common|widespread|prevalent|ubiquitous|well-known|major|important|defined\s+as|understood\s+as)|has\s+(?:long\s+)?been\s+(?:recognized|studied|defined|viewed|widely)|previous\s+(?:research|studies|work|literature)|prior\s+(?:research|studies|work|literature)|little\s+is\s+known\s+about|remains?\s+(?:unclear|poorly\s+understood|understudied)|often\s+(?:considered|described\s+as|characterized\s+by)|plays?\s+an?\s+important\s+role\s+in)\b/i;
+
+const EXPLICIT_RESULT_HEADING_PATTERN = /^(?:results?|findings?|conclusions?)\s*:/i;
+const EXPLICIT_NON_RESULT_HEADING_PATTERN =
+  /^(?:background|context|introduction|objective|objectives|aim|aims|purpose|methods?|methodology|materials?\s+and\s+methods?|design|participants?|setting|procedure)\s*:/i;
+
+interface SentenceClassification {
+  claimType: 'reported_finding' | 'unclassified_abstract_excerpt';
+  category: Exclude<ExcerptCategory, 'title_only'>;
+  verificationStatus: 'verified_source_excerpt' | 'human_review_required';
+  reason: string;
+}
+
+function classifyAbstractSentence(sentence: string): SentenceClassification {
+  const trimmed = sentence.trim();
+  const hasExplicitResultHeading = EXPLICIT_RESULT_HEADING_PATTERN.test(trimmed);
+  const hasNonResultHeading = EXPLICIT_NON_RESULT_HEADING_PATTERN.test(trimmed);
+  const hasObjectiveSignal = OBJECTIVE_OR_AIM_PATTERN.test(trimmed);
+  const hasMethodSignal = METHODOLOGY_SENTENCE_PATTERN.test(trimmed);
+  const hasBackgroundSignal = BACKGROUND_CONTEXT_PATTERN.test(trimmed);
+  const hasResultSignal = EXPLICIT_RESULT_FINDING_PATTERN.test(trimmed);
+
+  // Explicit non-result section heading takes precedence
+  if (hasNonResultHeading && !hasExplicitResultHeading) {
+    if (/^(?:objective|objectives|aim|aims|purpose)\s*:/i.test(trimmed)) {
+      return {
+        claimType: 'unclassified_abstract_excerpt',
+        category: 'objective_or_aim',
+        verificationStatus: 'human_review_required',
+        reason: 'Abstract sentence is labelled as an objective/aim rather than a reported result.',
+      };
+    }
+    if (/^(?:methods?|methodology|materials?\s+and\s+methods?|design|participants?|setting|procedure)\s*:/i.test(trimmed)) {
+      return {
+        claimType: 'unclassified_abstract_excerpt',
+        category: 'methodology',
+        verificationStatus: 'human_review_required',
+        reason: 'Abstract sentence is labelled as methodology rather than a reported result.',
+      };
+    }
+    return {
+      claimType: 'unclassified_abstract_excerpt',
+      category: 'background_or_context',
+      verificationStatus: 'human_review_required',
+      reason: 'Abstract sentence is labelled as background/context rather than a reported result.',
+    };
+  }
+
+  // Sentences stating study aims/objectives are NOT findings even if they mention target outcomes
+  if (hasObjectiveSignal && !/\b(?:found\s+that|results?\s+(?:show|indicate|reveal|demonstrate)|findings?\s+(?:show|indicate|reveal|demonstrate)|showed\s+that|revealed\s+that)\b/i.test(trimmed)) {
+    return {
+      claimType: 'unclassified_abstract_excerpt',
+      category: 'objective_or_aim',
+      verificationStatus: 'human_review_required',
+      reason: 'Sentence describes study aim or objective rather than an observed result or outcome.',
+    };
+  }
+
+  // Explicit result phrasing (e.g. "Results:", "found that", "statistically significant", observed direction)
+  // takes precedence over method phrasing when both appear in one combined sentence (e.g. "This RCT found that...")
+  if (hasExplicitResultHeading || hasResultSignal) {
+    return {
+      claimType: 'reported_finding',
+      category: 'result_candidate',
+      verificationStatus: 'verified_source_excerpt',
+      reason: hasExplicitResultHeading
+        ? 'Verbatim excerpt explicitly headed as results/findings/conclusion in the abstract.'
+        : 'Verbatim excerpt contains result- or outcome-oriented wording (still requires full-text verification).',
+    };
+  }
+
+  if (hasMethodSignal) {
+    return {
+      claimType: 'unclassified_abstract_excerpt',
+      category: 'methodology',
+      verificationStatus: 'human_review_required',
+      reason: 'Sentence describes sample, data collection, or research design rather than a reported result.',
+    };
+  }
+
+  if (hasBackgroundSignal) {
+    return {
+      claimType: 'unclassified_abstract_excerpt',
+      category: 'background_or_context',
+      verificationStatus: 'human_review_required',
+      reason: 'Sentence provides background or general context rather than a reported study result.',
+    };
+  }
+
+  return {
+    claimType: 'unclassified_abstract_excerpt',
+    category: 'unclassified',
+    verificationStatus: 'human_review_required',
+    reason: 'Wording does not clearly indicate a study result or outcome; preserved for human review.',
+  };
+}
 
 function splitSentences(text: string): string[] {
   const cleaned = text.replace(/\s+/g, ' ').trim();
@@ -367,7 +513,7 @@ function validateExternalClaim(
   claim: ClaimToValidateInput,
   refByPaperId: Map<string, DossierReference>,
   paperById: Map<string, ResearchPaper>,
-): UnsupportedClaimFlag | null {
+): ClaimValidationResult {
   const cleanText = typeof claim.text === 'string' ? claim.text.trim() : '';
   const citedIds = Array.isArray(claim.supportingPaperIds)
     ? claim.supportingPaperIds.filter((id): id is string => typeof id === 'string' && Boolean(id.trim()))
@@ -379,6 +525,10 @@ function validateExternalClaim(
       claim_text: '(empty claim)',
       cited_paper_ids: citedIds,
       status: 'flagged_unsupported',
+      check_method: 'preliminary_lexical_screening',
+      scientifically_verified: false,
+      requires_human_verification: true,
+      matched_terms: [],
       reason: 'Claim text is empty and cannot be traced to a supporting source.',
     };
   }
@@ -389,6 +539,10 @@ function validateExternalClaim(
       claim_text: cleanText,
       cited_paper_ids: [],
       status: 'flagged_unsupported',
+      check_method: 'preliminary_lexical_screening',
+      scientifically_verified: false,
+      requires_human_verification: true,
+      matched_terms: [],
       reason: 'No supporting paper IDs provided; every claim must link to at least one source.',
     };
   }
@@ -400,6 +554,10 @@ function validateExternalClaim(
       claim_text: cleanText,
       cited_paper_ids: citedIds,
       status: 'flagged_unsupported',
+      check_method: 'preliminary_lexical_screening',
+      scientifically_verified: false,
+      requires_human_verification: true,
+      matched_terms: [],
       reason: `Referenced paper ID(s) not found in dossier sources: ${missingIds.join(', ')}.`,
     };
   }
@@ -411,43 +569,83 @@ function validateExternalClaim(
       claim_text: cleanText,
       cited_paper_ids: citedIds,
       status: 'flagged_unsupported',
+      check_method: 'preliminary_lexical_screening',
+      scientifically_verified: false,
+      requires_human_verification: true,
+      matched_terms: [],
       reason:
-        'Cited paper(s) have no available abstract. Claims cannot be verified from a title alone.',
+        'Cited paper(s) have no available abstract. Preliminary screening cannot assess claims from a title alone; human verification required.',
     };
   }
 
-  // Require basic lexical grounding in at least one cited paper's title or abstract
+  // Preliminary lexical screening only — NOT semantic fact-checking or proof of scientific support.
   const stopWords = new Set([
     'the', 'and', 'for', 'with', 'that', 'this', 'from', 'into', 'have', 'were',
     'they', 'their', 'about', 'there', 'which', 'when', 'than', 'also', 'more',
     'some', 'such', 'only', 'over', 'after', 'before', 'could', 'would', 'should',
   ]);
-  const claimTerms = cleanText
-    .toLowerCase()
-    .replace(/[^a-z0-9\s-]/g, ' ')
-    .split(/\s+/)
-    .filter((w) => w.length >= 4 && !stopWords.has(w));
+  const claimTerms = Array.from(
+    new Set(
+      cleanText
+        .toLowerCase()
+        .replace(/[^a-z0-9\s-]/g, ' ')
+        .split(/\s+/)
+        .filter((w) => w.length >= 4 && !stopWords.has(w)),
+    ),
+  );
 
-  if (claimTerms.length > 0) {
-    const isGrounded = citedWithAbstract.some((id) => {
-      const p = paperById.get(id);
-      const sourceText = `${p?.title ?? ''} ${p?.abstract ?? ''}`.toLowerCase();
-      const hits = claimTerms.filter((term) => sourceText.includes(term)).length;
-      return hits >= Math.min(2, claimTerms.length);
-    });
-    if (!isGrounded) {
-      return {
-        id: randomUUID(),
-        claim_text: cleanText,
-        cited_paper_ids: citedIds,
-        status: 'flagged_unsupported',
-        reason:
-          'Claim terminology does not match the available title or abstract text of the cited paper(s).',
-      };
+  if (claimTerms.length === 0) {
+    return {
+      id: randomUUID(),
+      claim_text: cleanText,
+      cited_paper_ids: citedIds,
+      status: 'flagged_unsupported',
+      check_method: 'preliminary_lexical_screening',
+      scientifically_verified: false,
+      requires_human_verification: true,
+      matched_terms: [],
+      reason:
+        'Insufficient substantive terminology for preliminary lexical screening; human verification against the cited source is required.',
+    };
+  }
+
+  let bestMatchedTerms: string[] = [];
+  for (const id of citedWithAbstract) {
+    const p = paperById.get(id);
+    const sourceText = `${p?.title ?? ''} ${p?.abstract ?? ''}`.toLowerCase();
+    const matched = claimTerms.filter((term) => sourceText.includes(term));
+    if (matched.length > bestMatchedTerms.length) {
+      bestMatchedTerms = matched;
     }
   }
 
-  return null;
+  if (bestMatchedTerms.length < Math.min(2, claimTerms.length)) {
+    return {
+      id: randomUUID(),
+      claim_text: cleanText,
+      cited_paper_ids: citedIds,
+      status: 'flagged_unsupported',
+      check_method: 'preliminary_lexical_screening',
+      scientifically_verified: false,
+      requires_human_verification: true,
+      matched_terms: bestMatchedTerms,
+      reason:
+        'Claim failed preliminary lexical screening: terminology does not overlap sufficiently with the available title/abstract of the cited paper(s).',
+    };
+  }
+
+  return {
+    id: randomUUID(),
+    claim_text: cleanText,
+    cited_paper_ids: citedIds,
+    status: 'preliminary_lexical_match_requires_human_review',
+    check_method: 'preliminary_lexical_screening',
+    scientifically_verified: false,
+    requires_human_verification: true,
+    matched_terms: bestMatchedTerms,
+    reason:
+      'Passed preliminary keyword-overlap screening only. Keyword overlap does NOT prove scientific support or factual accuracy; human verification against the source abstract and full paper is required.',
+  };
 }
 
 export async function generateResearchDossier(
@@ -498,6 +696,7 @@ export async function generateResearchDossier(
   const storyAngles: DossierStoryAngle[] = [];
   const evidenceGaps: DossierEvidenceGap[] = [];
   const unsupportedClaims: UnsupportedClaimFlag[] = [];
+  const claimValidationResults: ClaimValidationResult[] = [];
 
   let screenedRelevant = 0;
   let screenedUncertain = 0;
@@ -565,17 +764,24 @@ export async function generateResearchDossier(
       }
     }
 
-    // Findings: strictly verbatim excerpts from available abstract (never invent from missing abstracts)
+    // Extract verbatim abstract sentences and classify conservatively:
+    // only label as "reported_finding" when wording defensibly indicates a result or outcome.
     if (abstractText) {
-      const sentences = splitSentences(abstractText).slice(0, 3);
+      const sentences = splitSentences(abstractText).slice(0, 12);
       for (let i = 0; i < sentences.length; i++) {
         const excerpt = sentences[i];
+        const classification = classifyAbstractSentence(excerpt);
+        const isResultFinding = classification.claimType === 'reported_finding';
         findings.push({
           id: `F-${ref.reference_id}-${i + 1}`,
-          claim_type: 'reported_finding',
-          verification_status: 'verified_source_excerpt',
+          claim_type: classification.claimType,
+          excerpt_category: classification.category,
+          classification_reason: classification.reason,
+          verification_status: classification.verificationStatus,
           source_scope: 'abstract_excerpt',
-          statement: `Abstract excerpt from ${ref.citation_label}: "${excerpt}"`,
+          statement: isResultFinding
+            ? `Reported result excerpt from ${ref.citation_label}: "${excerpt}"`
+            : `Unclassified abstract excerpt (${classification.category.replace(/_/g, ' ')}) from ${ref.citation_label}: "${excerpt}"`,
           excerpt,
           matched_concepts: findRelatedConcepts(
             excerpt.toLowerCase(),
@@ -583,10 +789,11 @@ export async function generateResearchDossier(
           ),
           supporting_paper_ids: [paper.id],
           reference_ids: [ref.reference_id],
-          note:
-            ref.evidence_level === 'short_abstract'
-              ? 'Derived from a short abstract below the minimum length threshold; full-text verification required.'
-              : 'Verbatim abstract excerpt only; an abstract is not a substitute for the full paper.',
+          note: isResultFinding
+            ? ref.evidence_level === 'short_abstract'
+              ? 'Result-oriented verbatim excerpt from a short abstract below the minimum length threshold; full-text verification required.'
+              : 'Verbatim abstract excerpt containing result/outcome wording; an abstract is not a substitute for the full paper.'
+            : 'Preserved verbatim for context and human review — NOT classified as a reported finding because wording does not defensibly establish a study result or outcome.',
         });
 
         // Explicit tension/contrast inside an abstract
@@ -607,18 +814,21 @@ export async function generateResearchDossier(
         }
       }
     } else {
-      // Explicitly flag title-only record instead of fabricating findings
+      // Explicitly flag title-only record as title_only_evidence (never a reported research finding)
       findings.push({
         id: `F-${ref.reference_id}-title`,
-        claim_type: 'reported_finding',
+        claim_type: 'title_only_evidence',
+        excerpt_category: 'title_only',
+        classification_reason:
+          'No abstract available; title-only records cannot be classified as reported research findings.',
         verification_status: 'title_only',
         source_scope: 'title_only',
-        statement: `Insufficient evidence: ${ref.citation_label} has no abstract available. Title only: "${paper.title}".`,
+        statement: `Title-only evidence (insufficient for findings): ${ref.citation_label} has no abstract available. Title: "${paper.title}".`,
         excerpt: paper.title,
         matched_concepts: matchedConcepts,
         supporting_paper_ids: [paper.id],
         reference_ids: [ref.reference_id],
-        note: 'No finding can be extracted because the abstract is missing. Enrich or recover the abstract, or inspect the full text.',
+        note: 'Title-only record — NOT an actual research finding. Enrich or recover the abstract, or inspect the full text.',
       });
     }
 
@@ -721,17 +931,17 @@ export async function generateResearchDossier(
       }
     }
 
-    // Interpretations (explicitly labelled tentative, never facts)
+    // Interpretations (explicitly tentative and never labelled verified_source_excerpt)
     interpretations.push({
       id: `I-${conceptKey}`,
       claim_type: 'interpretation',
-      verification_status: 'verified_source_excerpt',
+      verification_status: 'human_review_required',
       concept_key: conceptKey,
-      statement: `Possible explanation to explore: "${formatConceptLabel(conceptKey)}" appears in ${entries.length} abstract(s) related to ${profile.displayName} (${entries.map((e) => e.ref.citation_label).join(', ')}).`,
+      statement: `Possible theme to review: "${formatConceptLabel(conceptKey)}" appears in ${entries.length} abstract(s) related to ${profile.displayName} (${entries.map((e) => e.ref.citation_label).join(', ')}).`,
       supporting_paper_ids: entries.map((e) => e.paper.id),
       reference_ids: entries.map((e) => e.ref.reference_id),
       caveat:
-        'Deterministic concept-level interpretation only. Does not establish causality or substitute for human synthesis.',
+        'Tentative concept-level interpretation derived from keyword patterns — NOT a directly verified source excerpt. Requires human review and does not establish causality.',
     });
   }
 
@@ -794,12 +1004,22 @@ export async function generateResearchDossier(
     }
   }
 
-  // Validate any externally submitted claims (reject/flag unsupported ones explicitly)
+  // Preliminary lexical screening of externally submitted claims (NOT semantic fact-checking)
   if (Array.isArray(options.claimsToValidate)) {
     for (const claim of options.claimsToValidate) {
-      const flag = validateExternalClaim(claim, refByPaperId, paperById);
-      if (flag) {
-        unsupportedClaims.push(flag);
+      const result = validateExternalClaim(claim, refByPaperId, paperById);
+      claimValidationResults.push(result);
+      if (result.status === 'flagged_unsupported') {
+        unsupportedClaims.push({
+          id: result.id,
+          claim_text: result.claim_text,
+          cited_paper_ids: result.cited_paper_ids,
+          status: 'flagged_unsupported',
+          check_method: result.check_method,
+          scientifically_verified: false,
+          requires_human_verification: true,
+          reason: result.reason,
+        });
       }
     }
   }
@@ -901,6 +1121,22 @@ export async function generateResearchDossier(
     });
   }
 
+  const preliminaryLexicalMatches = claimValidationResults.filter(
+    (r) => r.status === 'preliminary_lexical_match_requires_human_review',
+  );
+  if (preliminaryLexicalMatches.length > 0) {
+    evidenceGaps.push({
+      id: 'G-lexical-human-review',
+      gap_type: 'insufficient_evidence',
+      severity: 'warning',
+      message: `${preliminaryLexicalMatches.length} submitted claim(s) passed preliminary keyword-overlap screening only. Keyword overlap does not verify scientific accuracy — human review is required.`,
+      affected_paper_ids: Array.from(
+        new Set(preliminaryLexicalMatches.flatMap((c) => c.cited_paper_ids)),
+      ),
+      reference_ids: [],
+    });
+  }
+
   const evidenceQualityRating: EvidenceQualityRating =
     papers.length === 0 || papersWithAbstract === 0
       ? 'insufficient'
@@ -908,9 +1144,22 @@ export async function generateResearchDossier(
         ? 'limited_mixed'
         : 'preliminary_abstract_only';
 
+  const reportedFindingsCount = findings.filter(
+    (f) => f.claim_type === 'reported_finding',
+  ).length;
+  const unclassifiedExcerptsCount = findings.filter(
+    (f) => f.claim_type === 'unclassified_abstract_excerpt',
+  ).length;
+  const titleOnlyRecordsCount = findings.filter(
+    (f) => f.claim_type === 'title_only_evidence',
+  ).length;
   const verifiedClaims = findings.filter(
     (f) => f.verification_status === 'verified_source_excerpt',
   ).length;
+  const humanReviewRequiredClaims =
+    findings.filter((f) => f.verification_status === 'human_review_required').length +
+    interpretations.filter((i) => i.verification_status === 'human_review_required').length +
+    preliminaryLexicalMatches.length;
   const titleOnlyClaims = findings.filter(
     (f) => f.verification_status === 'title_only',
   ).length;
@@ -928,7 +1177,7 @@ export async function generateResearchDossier(
     extractor_version: DOSSIER_EXTRACTOR_VERSION,
     is_ai_generated: false,
     extraction_disclaimer:
-      'Generated via deterministic rule-based extraction from screened titles and available abstracts only. This is NOT an AI synthesis and NOT a full-text scientific review. Human review is required before storytelling.',
+      'Generated via deterministic rule-based extraction from screened titles and available abstracts only. This is NOT an AI synthesis and NOT a full-text scientific review. Lexical claim checks are preliminary screening only. Human review is required before storytelling.',
     evidence_scope: 'title_and_abstract_only',
     evidence_quality_rating: evidenceQualityRating,
     review_status: 'draft',
@@ -947,7 +1196,9 @@ export async function generateResearchDossier(
       papers_with_abstract: papersWithAbstract,
       papers_missing_abstract: papersMissingAbstract,
       papers_short_abstract: papersShortAbstract,
-      findings_count: findings.length,
+      findings_count: reportedFindingsCount,
+      unclassified_excerpts_count: unclassifiedExcerptsCount,
+      title_only_records_count: titleOnlyRecordsCount,
       methods_documented_count: methods.length,
       limitations_documented_count: limitations.length,
       agreements_count: agreements.length,
@@ -965,11 +1216,15 @@ export async function generateResearchDossier(
     story_angles: storyAngles,
     evidence_gaps: evidenceGaps,
     unsupported_claims: unsupportedClaims,
+    claim_validation_results: claimValidationResults,
     traceability: {
-      total_claims_checked: findings.length + unsupportedClaims.length,
+      total_claims_checked: findings.length + claimValidationResults.length,
       verified_claims: verifiedClaims,
+      human_review_required_claims: humanReviewRequiredClaims,
       title_only_claims: titleOnlyClaims,
+      preliminary_lexical_matches: preliminaryLexicalMatches.length,
       flagged_unsupported_claims: unsupportedClaims.length,
+      validation_method: 'preliminary_lexical_screening_not_semantic_verification',
       all_supported_claims_have_references: allSupportedHaveRefs,
     },
   };

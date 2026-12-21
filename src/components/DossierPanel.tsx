@@ -16,8 +16,19 @@ import {
 
 type DossierReviewStatus = 'draft' | 'reviewed';
 type EvidenceQualityRating = 'insufficient' | 'preliminary_abstract_only' | 'limited_mixed';
-type VerificationStatus = 'verified_source_excerpt' | 'title_only' | 'flagged_unsupported';
+type VerificationStatus =
+  | 'verified_source_excerpt'
+  | 'human_review_required'
+  | 'title_only'
+  | 'flagged_unsupported';
 type EvidenceScope = 'abstract_excerpt' | 'title_only';
+type ExcerptCategory =
+  | 'result_candidate'
+  | 'background_or_context'
+  | 'objective_or_aim'
+  | 'methodology'
+  | 'unclassified'
+  | 'title_only';
 
 interface DossierActor {
   userId: string;
@@ -45,7 +56,9 @@ interface DossierReference {
 
 interface DossierFinding {
   id: string;
-  claim_type: 'reported_finding';
+  claim_type: 'reported_finding' | 'unclassified_abstract_excerpt' | 'title_only_evidence';
+  excerpt_category: ExcerptCategory;
+  classification_reason: string;
   verification_status: VerificationStatus;
   source_scope: EvidenceScope;
   statement: string;
@@ -59,7 +72,7 @@ interface DossierFinding {
 interface DossierInterpretation {
   id: string;
   claim_type: 'interpretation';
-  verification_status: VerificationStatus;
+  verification_status: 'human_review_required';
   concept_key: string;
   statement: string;
   supporting_paper_ids: string[];
@@ -135,14 +148,32 @@ interface UnsupportedClaimFlag {
   claim_text: string;
   cited_paper_ids: string[];
   status: 'flagged_unsupported';
+  check_method: 'preliminary_lexical_screening';
+  scientifically_verified: false;
+  requires_human_verification: true;
+  reason: string;
+}
+
+interface ClaimValidationResult {
+  id: string;
+  claim_text: string;
+  cited_paper_ids: string[];
+  status: 'flagged_unsupported' | 'preliminary_lexical_match_requires_human_review';
+  check_method: 'preliminary_lexical_screening';
+  scientifically_verified: false;
+  requires_human_verification: true;
+  matched_terms: string[];
   reason: string;
 }
 
 interface DossierTraceabilitySummary {
   total_claims_checked: number;
   verified_claims: number;
+  human_review_required_claims: number;
   title_only_claims: number;
+  preliminary_lexical_matches: number;
   flagged_unsupported_claims: number;
+  validation_method: 'preliminary_lexical_screening_not_semantic_verification';
   all_supported_claims_have_references: boolean;
 }
 
@@ -156,6 +187,8 @@ interface DossierCounts {
   papers_missing_abstract: number;
   papers_short_abstract: number;
   findings_count: number;
+  unclassified_excerpts_count: number;
+  title_only_records_count: number;
   methods_documented_count: number;
   limitations_documented_count: number;
   agreements_count: number;
@@ -193,6 +226,7 @@ export interface ResearchDossier {
   story_angles: DossierStoryAngle[];
   evidence_gaps: DossierEvidenceGap[];
   unsupported_claims: UnsupportedClaimFlag[];
+  claim_validation_results?: ClaimValidationResult[];
   traceability: DossierTraceabilitySummary;
 }
 
@@ -520,7 +554,11 @@ export function DossierPanel({
           <div className="flex flex-wrap gap-1.5 border-b border-stone-200 pb-3">
             {(
               [
-                ['findings', `Key Findings (${activeDossier.findings.length})`, FileText],
+                [
+                  'findings',
+                  `Findings & Excerpts (${activeDossier.counts.findings_count} / ${activeDossier.findings.length})`,
+                  FileText,
+                ],
                 [
                   'interpretations',
                   `Interpretations (${activeDossier.interpretations.length})`,
@@ -587,9 +625,11 @@ export function DossierPanel({
                         <div className="flex flex-wrap items-center gap-2">
                           <VerificationBadge status={finding.verification_status} />
                           <span className="rounded bg-stone-200 px-1.5 py-0.5 text-[10px] font-medium text-stone-700">
-                            {finding.source_scope === 'abstract_excerpt'
-                              ? 'Verbatim Abstract Excerpt'
-                              : 'Title Only'}
+                            {finding.claim_type === 'reported_finding'
+                              ? 'Result Candidate (Abstract)'
+                              : finding.claim_type === 'title_only_evidence'
+                                ? 'Title-Only Evidence (Not a Finding)'
+                                : `Unclassified Excerpt: ${finding.excerpt_category.replace(/_/g, ' ')}`}
                           </span>
                         </div>
                         {renderRefBadges(finding.reference_ids)}
@@ -597,6 +637,11 @@ export function DossierPanel({
                       <p className="mt-2 text-xs leading-relaxed text-stone-900">
                         {finding.statement}
                       </p>
+                      {finding.classification_reason && (
+                        <p className="mt-1 text-[11px] text-stone-600">
+                          Classification basis: {finding.classification_reason}
+                        </p>
+                      )}
                       {finding.matched_concepts.length > 0 && (
                         <div className="mt-2 flex flex-wrap gap-1">
                           {finding.matched_concepts.map((concept) => (
@@ -633,7 +678,8 @@ export function DossierPanel({
                       className="rounded-md border border-stone-200 bg-stone-50/60 p-3"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <VerificationBadge status={item.verification_status} />
                           <span className="rounded bg-blue-100 px-1.5 py-0.5 text-[10px] font-semibold text-blue-900">
                             Tentative Interpretation
                           </span>
@@ -868,6 +914,38 @@ export function DossierPanel({
                   </div>
                 )}
 
+                {Array.isArray(activeDossier.claim_validation_results) &&
+                  activeDossier.claim_validation_results.some(
+                    (r) => r.status === 'preliminary_lexical_match_requires_human_review',
+                  ) && (
+                    <div className="space-y-2">
+                      <h3 className="text-xs font-semibold uppercase tracking-wide text-amber-800">
+                        Preliminary Lexical Matches (Not Scientifically Verified)
+                      </h3>
+                      {activeDossier.claim_validation_results
+                        .filter(
+                          (r) => r.status === 'preliminary_lexical_match_requires_human_review',
+                        )
+                        .map((item) => (
+                          <div
+                            key={item.id}
+                            className="rounded-md border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950"
+                          >
+                            <div className="font-semibold">
+                              Preliminary Keyword Overlap — Human Review Required
+                            </div>
+                            <p className="mt-1">“{item.claim_text}”</p>
+                            <p className="mt-1 text-[11px] text-amber-900">{item.reason}</p>
+                            {item.matched_terms.length > 0 && (
+                              <p className="mt-1 font-mono text-[10px] text-amber-800">
+                                Matched terms: {item.matched_terms.join(', ')}
+                              </p>
+                            )}
+                          </div>
+                        ))}
+                    </div>
+                  )}
+
                 <h3 className="text-xs font-semibold uppercase tracking-wide text-stone-600">
                   Evidence Gaps ({activeDossier.evidence_gaps.length})
                 </h3>
@@ -915,8 +993,16 @@ export function DossierPanel({
                       : 'Unlinked claims detected'}
                   </span>
                   <span>Checked: {activeDossier.traceability.total_claims_checked}</span>
-                  <span>Verified excerpts: {activeDossier.traceability.verified_claims}</span>
+                  <span>Result excerpts: {activeDossier.traceability.verified_claims}</span>
+                  <span>
+                    Human review required:{' '}
+                    {activeDossier.traceability.human_review_required_claims}
+                  </span>
                   <span>Title-only: {activeDossier.traceability.title_only_claims}</span>
+                  <span>
+                    Lexical matches (unverified):{' '}
+                    {activeDossier.traceability.preliminary_lexical_matches}
+                  </span>
                   <span>
                     Flagged unsupported: {activeDossier.traceability.flagged_unsupported_claims}
                   </span>
@@ -1146,6 +1232,13 @@ function VerificationBadge({ status }: { status: VerificationStatus }) {
     return (
       <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-900">
         Verified Source Excerpt
+      </span>
+    );
+  }
+  if (status === 'human_review_required') {
+    return (
+      <span className="rounded bg-blue-100 px-1.5 py-0.5 text-[10px] font-semibold text-blue-900">
+        Human Review Required
       </span>
     );
   }
