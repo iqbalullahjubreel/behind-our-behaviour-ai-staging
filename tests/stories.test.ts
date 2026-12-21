@@ -554,4 +554,336 @@ describe('Stage 1H — Story Intelligence Foundation', () => {
     expect(archiveRes.status).toBe(200);
     expect(archiveRes.body.script_production_eligible).toBe(false);
   });
+
+  it('blocks documented_real eligibility without research and flags unsupported claims across all classifications', async () => {
+    // 1. Documented-real story WITHOUT linked dossiers stays blocked even after ADMIN approval
+    const docRes = await request(app)
+      .post('/api/stories')
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({
+        title: 'Sleep Debt Without Sources',
+        classification: 'documented_real',
+        genre: 'documented-real-life',
+      });
+    expect(docRes.status).toBe(201);
+    const docId = docRes.body.id as string;
+    expect(docRes.body.research_integration.factual_integrity_summary.source_links_prove_truth).toBe(
+      false,
+    );
+    expect(
+      docRes.body.research_integration.factual_integrity_summary.requires_human_verification,
+    ).toBe(true);
+
+    await request(app)
+      .patch(`/api/stories/${docId}/review`)
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({ status: 'under_review' });
+    const ungroundedApproved = await request(app)
+      .patch(`/api/stories/${docId}/review`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ status: 'approved' });
+    expect(ungroundedApproved.status).toBe(200);
+    expect(ungroundedApproved.body.workflow_status).toBe('approved');
+    expect(ungroundedApproved.body.script_production_eligible).toBe(false);
+
+    // Link a real dossier and add a valid source-linked claim -> invalidates approval & bumps revision
+    const dossierRes = await request(app)
+      .post('/api/dossiers')
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({ contentId: DEFAULT_CONTENT_ID });
+    expect(dossierRes.status).toBe(201);
+    const dossierId = dossierRes.body.id as string;
+    const validRefId = dossierRes.body.references[0].reference_id as string;
+
+    const linkedRes = await request(app)
+      .post(`/api/stories/${docId}/dossiers`)
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({ dossierId });
+    expect(linkedRes.status).toBe(200);
+    expect(linkedRes.body.workflow_status).toBe('under_review');
+    expect(linkedRes.body.content_revision).toBe(2);
+    expect(linkedRes.body.script_production_eligible).toBe(false);
+
+    const validClaimRes = await request(app)
+      .post(`/api/stories/${docId}/claims`)
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({
+        claim_text: 'Linked claim traceable to research dossier reference.',
+        claim_category: 'documented_fact',
+        dossier_id: dossierId,
+        reference_ids: [validRefId],
+      });
+    expect(validClaimRes.status).toBe(201);
+    expect(validClaimRes.body.claim.verification_status).toBe(
+      'source_linked_requires_human_review',
+    );
+    expect(
+      validClaimRes.body.story.research_integration.factual_integrity_summary
+        .source_links_prove_truth,
+    ).toBe(false);
+    expect(
+      validClaimRes.body.story.research_integration.factual_integrity_summary
+        .requires_human_verification,
+    ).toBe(true);
+
+    // Fresh ADMIN approval at latest revision makes documented_real eligible
+    const reapprovedDoc = await request(app)
+      .patch(`/api/stories/${docId}/review`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ status: 'approved', notes: 'Verified linked sources manually.' });
+    expect(reapprovedDoc.status).toBe(200);
+    expect(reapprovedDoc.body.approved_revision).toBe(reapprovedDoc.body.content_revision);
+    expect(reapprovedDoc.body.script_production_eligible).toBe(true);
+
+    // 2. Inspired-by-real-events: allows creative_addition, blocks unsupported documented_fact
+    const inspRes = await request(app)
+      .post('/api/stories')
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({
+        title: 'The Deadline Club',
+        classification: 'inspired_by_real_events',
+        genre: 'human-drama',
+        documentedInspiration: 'Based on student procrastination patterns.',
+        fictionalizedElements: ['Composite roommate Sam'],
+      });
+    expect(inspRes.status).toBe(201);
+    const inspId = inspRes.body.id as string;
+
+    const creativeClaim = await request(app)
+      .post(`/api/stories/${inspId}/claims`)
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({
+        claim_text: 'Sam forgets his umbrella in the library.',
+        claim_category: 'creative_addition',
+      });
+    expect(creativeClaim.status).toBe(201);
+    expect(creativeClaim.body.claim.verification_status).toBe('not_applicable_creative');
+
+    // Approve inspired story with only creative additions -> eligible
+    await request(app)
+      .patch(`/api/stories/${inspId}/review`)
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({ status: 'under_review' });
+    const inspApproved = await request(app)
+      .patch(`/api/stories/${inspId}/review`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ status: 'approved' });
+    expect(inspApproved.status).toBe(200);
+    expect(inspApproved.body.script_production_eligible).toBe(true);
+
+    // Add unsupported documented_fact -> invalidates approval & blocks eligibility even after re-approval
+    const badInspClaim = await request(app)
+      .post(`/api/stories/${inspId}/claims`)
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({
+        claim_text: 'Ninety percent of students drop out after one late paper.',
+        claim_category: 'documented_fact',
+      });
+    expect(badInspClaim.status).toBe(201);
+    expect(badInspClaim.body.claim.verification_status).toBe('flagged_unsupported');
+    expect(badInspClaim.body.story.workflow_status).toBe('under_review');
+    expect(badInspClaim.body.story.script_production_eligible).toBe(false);
+
+    const inspReapprovedBad = await request(app)
+      .patch(`/api/stories/${inspId}/review`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ status: 'approved' });
+    expect(inspReapprovedBad.status).toBe(200);
+    expect(inspReapprovedBad.body.script_production_eligible).toBe(false);
+
+    // 3. Fictional story: explicitly declared unsupported documented_fact also blocks eligibility
+    const ficRes = await request(app)
+      .post('/api/stories')
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({ title: 'Neon Alibi', classification: 'fictional', genre: 'mystery' });
+    const ficId = ficRes.body.id as string;
+    const badFicClaim = await request(app)
+      .post(`/api/stories/${ficId}/claims`)
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({
+        claim_text: 'A real-world clinical claim cited without any source.',
+        claim_category: 'documented_fact',
+      });
+    expect(badFicClaim.status).toBe(201);
+    expect(badFicClaim.body.claim.verification_status).toBe('flagged_unsupported');
+    expect(
+      badFicClaim.body.story.research_integration.factual_integrity_summary.integrity_status,
+    ).toBe('has_unsupported_claims');
+
+    await request(app)
+      .patch(`/api/stories/${ficId}/review`)
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({ status: 'under_review' });
+    const ficApprovedBad = await request(app)
+      .patch(`/api/stories/${ficId}/review`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ status: 'approved' });
+    expect(ficApprovedBad.status).toBe(200);
+    expect(ficApprovedBad.body.script_production_eligible).toBe(false);
+  });
+
+  it('invalidates approval and increments content_revision on edits, keeps GET read-only, and enforces RBAC on re-approval', async () => {
+    const createRes = await request(app)
+      .post('/api/stories')
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({
+        title: 'Midnight Ledger',
+        classification: 'fictional',
+        structureType: 'series',
+        genre: 'suspense',
+      });
+    expect(createRes.status).toBe(201);
+    expect(createRes.body.content_revision).toBe(1);
+    const storyId = createRes.body.id as string;
+
+    const charRes = await request(app)
+      .post(`/api/stories/${storyId}/characters`)
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({ name: 'Nora Hayes', description: 'Night archivist' });
+    const charId = charRes.body.character.id as string;
+
+    const epRes = await request(app)
+      .post(`/api/stories/${storyId}/episodes`)
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({ episode_number: 1, title: 'Missing Entry', summary: 'One ledger line vanishes.' });
+    const epId = epRes.body.episode.id as string;
+
+    const approveStory = async () => {
+      const current = await request(app)
+        .get(`/api/stories/${storyId}`)
+        .set('Authorization', `Bearer ${viewerToken}`);
+      if (current.body.workflow_status === 'draft') {
+        await request(app)
+          .patch(`/api/stories/${storyId}/review`)
+          .set('Authorization', `Bearer ${researcherToken}`)
+          .send({ status: 'under_review' });
+      }
+      const res = await request(app)
+        .patch(`/api/stories/${storyId}/review`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ status: 'approved' });
+      expect(res.status).toBe(200);
+      expect(res.body.workflow_status).toBe('approved');
+      expect(res.body.approved_revision).toBe(res.body.content_revision);
+      expect(res.body.script_production_eligible).toBe(true);
+      expect(res.body.approval_invalidated_at).toBeNull();
+      return res.body;
+    };
+
+    const assertInvalidated = (body: Record<string, unknown>, prevRevision: number) => {
+      expect(body.content_revision).toBe(prevRevision + 1);
+      expect(body.workflow_status).toBe('under_review');
+      expect(body.approved_by).toBeNull();
+      expect(body.approved_at).toBeNull();
+      expect(body.approved_revision).toBeNull();
+      expect(body.approval_invalidated_at).toBeTruthy();
+      expect(body.approval_invalidation_reason).toBeTruthy();
+      expect(body.script_production_eligible).toBe(false);
+      const history = body.review_history as Array<{
+        from_status: string;
+        to_status: string;
+        actor: { role: string };
+        content_revision: number;
+      }>;
+      const last = history[history.length - 1];
+      expect(last.from_status).toBe('approved');
+      expect(last.to_status).toBe('under_review');
+      expect(last.actor.role).toBe('SYSTEM');
+      expect(last.content_revision).toBe(prevRevision + 1);
+    };
+
+    // Initial approval
+    let approved = await approveStory();
+
+    // Read-only GETs must NOT increment revision or invalidate approval
+    const listCheck = await request(app)
+      .get('/api/stories')
+      .set('Authorization', `Bearer ${viewerToken}`);
+    expect(listCheck.status).toBe(200);
+    const detailCheck = await request(app)
+      .get(`/api/stories/${storyId}`)
+      .set('Authorization', `Bearer ${viewerToken}`);
+    expect(detailCheck.status).toBe(200);
+    expect(detailCheck.body.content_revision).toBe(approved.content_revision);
+    expect(detailCheck.body.workflow_status).toBe('approved');
+    expect(detailCheck.body.script_production_eligible).toBe(true);
+
+    // 1. Edit brief/details
+    const briefEdit = await request(app)
+      .patch(`/api/stories/${storyId}`)
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({ brief: { opening_hook: 'Someone signed her name tomorrow.' } });
+    expect(briefEdit.status).toBe(200);
+    assertInvalidated(briefEdit.body, approved.content_revision);
+
+    // Unauthorized RESEARCHER and VIEWER cannot restore approval
+    expect(
+      (
+        await request(app)
+          .patch(`/api/stories/${storyId}/review`)
+          .set('Authorization', `Bearer ${researcherToken}`)
+          .send({ status: 'approved' })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await request(app)
+          .patch(`/api/stories/${storyId}/review`)
+          .set('Authorization', `Bearer ${viewerToken}`)
+          .send({ status: 'approved' })
+      ).status,
+    ).toBe(403);
+
+    // 2. Edit story bible
+    approved = await approveStory();
+    const bibleEdit = await request(app)
+      .put(`/api/stories/${storyId}/bible`)
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({ setting: 'Basement Vault 4B' });
+    expect(bibleEdit.status).toBe(200);
+    assertInvalidated(bibleEdit.body, approved.content_revision);
+
+    // 3. Edit existing character (preserving stable ID)
+    approved = await approveStory();
+    const charEdit = await request(app)
+      .patch(`/api/stories/${storyId}/characters/${charId}`)
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({ history: 'Worked the night shift for seven winters.' });
+    expect(charEdit.status).toBe(200);
+    expect(charEdit.body.character.id).toBe(charId);
+    assertInvalidated(charEdit.body.story, approved.content_revision);
+
+    // 4. Edit existing episode (preserving stable ID)
+    approved = await approveStory();
+    const epEdit = await request(app)
+      .patch(`/api/stories/${storyId}/episodes/${epId}`)
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({
+        summary: 'Nora finds the ledger page torn out and taped behind the clock.',
+        character_ids: [charId],
+        continuity_references: [
+          { target_type: 'character', target_id: charId, note: 'Nora holds the brass key' },
+        ],
+      });
+    expect(epEdit.status).toBe(200);
+    expect(epEdit.body.episode.id).toBe(epId);
+    assertInvalidated(epEdit.body.story, approved.content_revision);
+
+    // 5. Add claim
+    approved = await approveStory();
+    const claimEdit = await request(app)
+      .post(`/api/stories/${storyId}/claims`)
+      .set('Authorization', `Bearer ${researcherToken}`)
+      .send({
+        claim_text: 'The vault clock stops at 03:17 every Thursday.',
+        claim_category: 'creative_addition',
+      });
+    expect(claimEdit.status).toBe(201);
+    assertInvalidated(claimEdit.body.story, approved.content_revision);
+
+    // Fresh ADMIN approval restores eligibility on latest revision
+    const finalApproved = await approveStory();
+    expect(finalApproved.approved_revision).toBe(finalApproved.content_revision);
+    expect(finalApproved.script_production_eligible).toBe(true);
+  });
 });

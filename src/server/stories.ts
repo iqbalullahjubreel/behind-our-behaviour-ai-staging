@@ -232,6 +232,8 @@ export interface StoryFactualIntegritySummary {
   creative_additions_count: number;
   unsupported_factual_claims_count: number;
   all_documented_claims_have_valid_sources: boolean;
+  source_links_prove_truth: false;
+  requires_human_verification: boolean;
   integrity_status: StoryIntegrityStatus;
 }
 
@@ -251,6 +253,7 @@ export interface StoryReviewEntry {
   notes: string | null;
   actor: StoryActor;
   timestamp: string;
+  content_revision: number;
 }
 
 /**
@@ -271,6 +274,10 @@ export interface StoryProject {
   video_format: string;
   target_duration_seconds: number;
   workflow_status: StoryWorkflowStatus;
+  content_revision: number;
+  approved_revision: number | null;
+  approval_invalidated_at: string | null;
+  approval_invalidation_reason: string | null;
   script_production_eligible: boolean;
   story_bible: StoryBible;
   characters: StoryCharacter[];
@@ -394,23 +401,70 @@ function computeFactualIntegrity(
     creative_additions_count: creativeAdditions.length,
     unsupported_factual_claims_count: unsupported.length,
     all_documented_claims_have_valid_sources: allDocumentedHaveSources,
+    source_links_prove_truth: false,
+    requires_human_verification:
+      classification !== 'fictional' || documentedClaims.length > 0 || interpretations.length > 0,
     integrity_status: integrityStatus,
   };
 }
 
 function computeScriptProductionEligible(story: {
   workflow_status: StoryWorkflowStatus;
+  content_revision: number;
+  approved_revision: number | null;
   classification: StoryClassification;
   research_integration: StoryResearchIntegration;
 }): boolean {
   if (story.workflow_status !== 'approved') return false;
-  if (
-    story.classification === 'documented_real' &&
-    story.research_integration.factual_integrity_summary.unsupported_factual_claims_count > 0
-  ) {
+  if (story.approved_revision === null || story.approved_revision !== story.content_revision) {
     return false;
   }
+
+  const summary = story.research_integration.factual_integrity_summary;
+  // Any unresolved unsupported factual claim blocks production eligibility across all classifications.
+  if (summary.unsupported_factual_claims_count > 0) {
+    return false;
+  }
+
+  // Documented real-life stories must have linked research dossiers and valid sources for documented claims.
+  if (story.classification === 'documented_real') {
+    if (summary.linked_dossiers_count === 0) return false;
+    if (!summary.all_documented_claims_have_valid_sources) return false;
+  }
+
+  // Inspired-by-real-events stories allow creative additions, but any declared documented claims must have valid sources.
+  if (story.classification === 'inspired_by_real_events') {
+    if (!summary.all_documented_claims_have_valid_sources) return false;
+  }
+
   return true;
+}
+
+function recordContentRevisionAndInvalidateApproval(
+  story: StoryProject,
+  reason: string,
+  now: string,
+): void {
+  const prevApprovedRevision = story.approved_revision;
+  story.content_revision += 1;
+
+  if (story.workflow_status === 'approved') {
+    story.workflow_status = 'under_review';
+    story.approved_by = null;
+    story.approved_at = null;
+    story.approved_revision = null;
+    story.approval_invalidated_at = now;
+    story.approval_invalidation_reason = reason;
+    story.review_history.push({
+      id: `rev-${randomUUID()}`,
+      from_status: 'approved',
+      to_status: 'under_review',
+      notes: `Approval for revision v${prevApprovedRevision ?? story.content_revision - 1} invalidated: ${reason}`,
+      actor: { userId: 'system', role: 'SYSTEM' },
+      timestamp: now,
+      content_revision: story.content_revision,
+    });
+  }
 }
 
 function recomputeEpisodeLinks(episodes: StoryEpisode[]): StoryEpisode[] {
@@ -752,6 +806,10 @@ export async function createStoryProject(input: CreateStoryInput): Promise<Story
     video_format: cleanString(input.videoFormat, 100) || 'vertical-9:16',
     target_duration_seconds: targetDurationSeconds,
     workflow_status: 'draft',
+    content_revision: 1,
+    approved_revision: null,
+    approval_invalidated_at: null,
+    approval_invalidation_reason: null,
     script_production_eligible: false,
     story_bible: createEmptyBible(),
     characters: [],
@@ -930,7 +988,13 @@ export async function updateStoryProject(
     );
   }
 
-  story.updated_at = new Date().toISOString();
+  const now = new Date().toISOString();
+  recordContentRevisionAndInvalidateApproval(
+    story,
+    'Story details, brief, classification, or structure updated.',
+    now,
+  );
+  story.updated_at = now;
   refreshStoryDerivedFields(story);
   return store.saveStory(story);
 }
@@ -990,7 +1054,10 @@ export async function updateStoryBible(
         : story.story_bible.continuity_notes,
   };
 
-  story.updated_at = new Date().toISOString();
+  const now = new Date().toISOString();
+  recordContentRevisionAndInvalidateApproval(story, 'Story bible updated.', now);
+  story.updated_at = now;
+  refreshStoryDerivedFields(story);
   return store.saveStory(story);
 }
 
@@ -1110,7 +1177,15 @@ export async function addOrUpdateCharacter(
   } else {
     story.characters.push(base);
   }
+  recordContentRevisionAndInvalidateApproval(
+    story,
+    existingIdx >= 0
+      ? `Character "${base.name}" updated.`
+      : `Character "${base.name}" added.`,
+    now,
+  );
   story.updated_at = now;
+  refreshStoryDerivedFields(story);
 
   const saved = await store.saveStory(story);
   const savedChar = saved.characters.find((c) => c.id === base.id)!;
@@ -1243,6 +1318,13 @@ export async function addOrUpdateEpisode(
   } else {
     story.episodes.push(ep);
   }
+  recordContentRevisionAndInvalidateApproval(
+    story,
+    existingIdx >= 0
+      ? `Episode ${ep.episode_number} ("${ep.title}") updated.`
+      : `Episode ${ep.episode_number} ("${ep.title}") added.`,
+    now,
+  );
   story.updated_at = now;
 
   refreshStoryDerivedFields(story);
@@ -1287,7 +1369,13 @@ export async function linkResearchDossierToStory(
     story.research_integration.linked_dossier_ids.push(dossier.id);
   }
 
-  story.updated_at = new Date().toISOString();
+  const now = new Date().toISOString();
+  recordContentRevisionAndInvalidateApproval(
+    story,
+    `Research dossier "${dossier.id}" linked or refreshed.`,
+    now,
+  );
+  story.updated_at = now;
   refreshStoryDerivedFields(story);
   return store.saveStory(story);
 }
@@ -1325,7 +1413,13 @@ export async function addStoryFactualClaim(
   });
 
   story.research_integration.factual_claims.push(claim);
-  story.updated_at = new Date().toISOString();
+  const now = new Date().toISOString();
+  recordContentRevisionAndInvalidateApproval(
+    story,
+    `Story claim (${claim.claim_category}) added.`,
+    now,
+  );
+  story.updated_at = now;
   refreshStoryDerivedFields(story);
   const saved = await store.saveStory(story);
   return {
@@ -1385,9 +1479,13 @@ export async function transitionStoryWorkflow(
   if (nextStatus === 'approved') {
     story.approved_by = { userId: input.actor.userId, role: input.actor.role };
     story.approved_at = now;
+    story.approved_revision = story.content_revision;
+    story.approval_invalidated_at = null;
+    story.approval_invalidation_reason = null;
   } else if (nextStatus === 'draft' || nextStatus === 'under_review') {
     story.approved_by = null;
     story.approved_at = null;
+    story.approved_revision = null;
   }
 
   story.review_history.push({
@@ -1397,6 +1495,7 @@ export async function transitionStoryWorkflow(
     notes,
     actor: { userId: input.actor.userId, role: input.actor.role },
     timestamp: now,
+    content_revision: story.content_revision,
   });
 
   story.updated_at = now;
