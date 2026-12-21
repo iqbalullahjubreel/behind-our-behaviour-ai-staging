@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { getServerConfig } from './config.js';
 import { normalizeDoi, normalizeTitle } from './textUtils.js';
+import type { DossierActor, DossierReviewStatus, ResearchDossier } from './dossier.js';
 
 export interface ContentQueueItem {
   id: string;
@@ -181,6 +182,7 @@ const mockQueue: ContentQueueItem[] = createInitialMockQueue();
 const mockSources: ResearchSource[] = [];
 const mockPapers: ResearchPaper[] = createInitialMockPapers();
 const mockEvaluations = createInitialMockEvaluations(mockPapers);
+const mockDossiers = new Map<string, ResearchDossier>();
 
 export function resetMockStoreForTests(): void {
   mockQueue.splice(0, mockQueue.length, ...createInitialMockQueue());
@@ -190,6 +192,7 @@ export function resetMockStoreForTests(): void {
   for (const [key, val] of createInitialMockEvaluations(mockPapers)) {
     mockEvaluations.set(key, val);
   }
+  mockDossiers.clear();
 }
 
 export const store = {
@@ -419,5 +422,43 @@ export const store = {
     for (const item of results) {
       mockEvaluations.set(item.paper_id, item);
     }
+  },
+
+  async listDossiers(contentId?: string): Promise<ResearchDossier[]> {
+    const items = Array.from(mockDossiers.values());
+    const filtered = contentId ? items.filter((d) => d.content_id === contentId) : items;
+    return filtered
+      .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
+      .map((d) => structuredClone(d));
+  },
+
+  async getDossier(dossierId: string): Promise<ResearchDossier | null> {
+    const found = mockDossiers.get(dossierId);
+    return found ? structuredClone(found) : null;
+  },
+
+  async saveDossier(dossier: ResearchDossier): Promise<ResearchDossier> {
+    mockDossiers.set(dossier.id, structuredClone(dossier));
+    return structuredClone(dossier);
+  },
+
+  async updateDossierReview(
+    dossierId: string,
+    updates: {
+      review_status: DossierReviewStatus;
+      review_notes: string | null;
+      reviewed_by: DossierActor | null;
+      reviewed_at: string | null;
+      updated_at: string;
+    },
+  ): Promise<ResearchDossier | null> {
+    const existing = mockDossiers.get(dossierId);
+    if (!existing) return null;
+    const updated: ResearchDossier = {
+      ...existing,
+      ...updates,
+    };
+    mockDossiers.set(dossierId, structuredClone(updated));
+    return structuredClone(updated);
   },
 };

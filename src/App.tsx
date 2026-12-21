@@ -23,6 +23,7 @@ import {
   Users,
   XCircle,
 } from 'lucide-react';
+import { DossierPanel } from './components/DossierPanel';
 
 type ScreeningStatus = 'pending' | 'relevant' | 'uncertain' | 'irrelevant';
 type UserRole = 'ADMIN' | 'RESEARCHER' | 'VIEWER';
@@ -1357,6 +1358,23 @@ export default function App() {
             </ul>
           )}
         </section>
+
+        {/* Research Dossier (Stage 1G) */}
+        <DossierPanel
+          contentId={selectedContentId}
+          profileId={selectedProfileId}
+          canWrite={canWriteResearch}
+          apiFetch={apiFetch}
+          onNotice={(message, tone = 'success') => {
+            setErrorMessage(null);
+            setStageWarnings([]);
+            setStageSummaryTone(tone);
+            setStageSummary(message);
+          }}
+          onError={(message) => {
+            setErrorMessage(message);
+          }}
+        />
 
         {/* Papers List */}
         <section className="rounded-lg border border-stone-200 bg-white">

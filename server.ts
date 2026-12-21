@@ -35,6 +35,11 @@ import {
 } from './src/server/jobs.js';
 
 import {
+  DossierError,
+  generateResearchDossier,
+  reviewResearchDossier,
+} from './src/server/dossier.js';
+import {
   AuthInputError,
   AuthProvider,
   MockTestAuthProvider,
@@ -417,6 +422,103 @@ export function createApp(options?: {
     }
     return res.json(job);
   });
+
+  app.get('/api/dossiers', requireAuth, requirePermission('research:read'), async (req, res) => {
+    try {
+      const contentId =
+        typeof req.query.contentId === 'string' && req.query.contentId.trim()
+          ? req.query.contentId.trim()
+          : undefined;
+      const dossiers = await store.listDossiers(contentId);
+      return res.json({
+        dossiers,
+        persistence: 'in-memory',
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Failed to list dossiers';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get(
+    '/api/dossiers/:dossierId',
+    requireAuth,
+    requirePermission('research:read'),
+    async (req, res) => {
+      try {
+        const dossier = await store.getDossier(req.params.dossierId);
+        if (!dossier) {
+          return res.status(404).json({ error: 'Research dossier not found.' });
+        }
+        return res.json(dossier);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : 'Failed to load dossier';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
+
+  app.post('/api/dossiers', requireAuth, requirePermission('research:write'), async (req, res) => {
+    try {
+      const contentId =
+        typeof req.body?.contentId === 'string' && req.body.contentId.trim()
+          ? req.body.contentId.trim()
+          : undefined;
+      const profileId =
+        req.body?.profileId !== undefined
+          ? String(req.body.profileId)
+          : req.body?.topicId !== undefined
+            ? String(req.body.topicId)
+            : undefined;
+      const includePending =
+        typeof req.body?.includePending === 'boolean' ? req.body.includePending : undefined;
+      const claimsToValidate = Array.isArray(req.body?.claimsToValidate)
+        ? req.body.claimsToValidate
+        : undefined;
+      const actor = req.auth ? { userId: req.auth.user.id, role: req.auth.user.role } : null;
+
+      const dossier = await generateResearchDossier({
+        contentId,
+        profileId,
+        customProfile: req.body?.customProfile,
+        includePending,
+        claimsToValidate,
+        actor,
+      });
+      return res.status(201).json(dossier);
+    } catch (error) {
+      if (error instanceof DossierError || error instanceof TopicProfileError) {
+        return res.status(error.statusCode).json({ error: error.message });
+      }
+      const msg = error instanceof Error ? error.message : 'Failed to generate dossier';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  app.patch(
+    '/api/dossiers/:dossierId/review',
+    requireAuth,
+    requirePermission('research:write'),
+    async (req, res) => {
+      try {
+        if (!req.auth?.user) {
+          return res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+        }
+        const updated = await reviewResearchDossier(req.params.dossierId, {
+          status: req.body?.status,
+          reviewNotes: req.body?.reviewNotes,
+          actor: { userId: req.auth.user.id, role: req.auth.user.role },
+        });
+        return res.json(updated);
+      } catch (error) {
+        if (error instanceof DossierError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const msg = error instanceof Error ? error.message : 'Failed to update dossier review';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
 
   app.get('/api/admin/users', requireAuth, requirePermission('admin:read'), async (_req, res) => {
     try {
