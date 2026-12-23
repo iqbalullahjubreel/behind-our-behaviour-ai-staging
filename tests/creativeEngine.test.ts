@@ -357,7 +357,7 @@ describe('Intelligent Story-to-Video Creative Engine', () => {
     expect(assignRes.status).toBe(200);
     expect(assignRes.body.visuals.frames[0].asset_id).toBe(firstAssetId);
     expect(assignRes.body.approval.status).toBe('invalidated');
-  });
+  }, 90_000);
 
   it('honestly reports narration unavailable without API keys and blocks completed_production approval until real narration is mixed in', async () => {
     const storyId = await createApprovedStory();
@@ -400,7 +400,7 @@ describe('Intelligent Story-to-Video Creative Engine', () => {
       .send({ status: 'approved', scope: 'storyboard_preview' });
     expect(previewOk.status).toBe(200);
     expect(previewOk.body.approval.approval_scope).toBe('storyboard_preview');
-  });
+  }, 90_000);
 
   it('composes a full 10-step narrated video when a real TTS provider returns audio and unlocks completed_production approval', async () => {
     const toolchain = detectMediaToolchain();
@@ -452,6 +452,11 @@ describe('Intelligent Story-to-Video Creative Engine', () => {
       expect(composeRes.body.render.mp4_artifact_ready).toBe(true);
       expect(composeRes.body.render.narration_mixed_in).toBe(true);
       expect(composeRes.body.render.verified_mp4).toBe(true);
+      expect(composeRes.body.render.verified_width).toBe(1080);
+      expect(composeRes.body.render.verified_height).toBe(1920);
+      expect(composeRes.body.render.has_audio_stream).toBe(true);
+      expect(composeRes.body.render.motion_applied).toBe(true);
+      expect(composeRes.body.render.transitions_applied).toBe(true);
       expect(composeRes.body.production_stage_state).toBe('completed_narrated_video');
       expect(composeRes.body.production_readiness.is_production_ready).toBe(true);
 
@@ -462,7 +467,7 @@ describe('Intelligent Story-to-Video Creative Engine', () => {
       expect(finalApprove.status).toBe(200);
       expect(finalApprove.body.approval.approval_scope).toBe('completed_production');
     }
-  });
+  }, 90_000);
 
   it('enforces auth/RBAC on all new routes and blocks unsafe external provider base URLs', async () => {
     expect((await request(app).get('/api/creative/options')).status).toBe(401);

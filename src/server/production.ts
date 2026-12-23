@@ -9,6 +9,7 @@ import { logEvent } from './logger.js';
 import {
   AspectRatio,
   BgmPreset,
+  RenderProfile,
   VisualAssemblyMode,
   WatermarkPosition,
   buildFfmpegRecipe,
@@ -31,10 +32,10 @@ import { detectMediaToolchain } from './providers.js';
 import {
   SceneCharacterAppearance,
   VisualAssetSource,
+  generateSceneVisualWithMeta,
   getVisualAsset,
   readVisualAssetBuffer,
   resetVisualAssetLibraryForTests,
-  resolveImageProvider,
   saveVisualAssetToLibrary,
 } from './visualAssets.js';
 import {
@@ -112,7 +113,16 @@ export interface AudioCueItem {
   start_seconds: number;
   end_seconds: number;
   voice_profile: string;
-  is_simulated: true;
+  is_simulated: boolean;
+}
+
+export interface AudioSceneTiming {
+  scene_number: number;
+  start_seconds: number;
+  end_seconds: number;
+  duration_seconds: number;
+  bytes: number;
+  file_name: string;
 }
 
 export interface AudioProduction {
@@ -126,6 +136,7 @@ export interface AudioProduction {
   total_duration_seconds: number;
   word_count: number;
   cue_sheet: AudioCueItem[];
+  scene_timings?: AudioSceneTiming[];
   ambient_wav_ready: boolean;
   ambient_wav_bytes: number;
   ambient_error: string | null;
@@ -173,6 +184,11 @@ export interface VisualProduction {
   palette: { bgStart: string; bgEnd: string; accent: string; text: string };
   frames: VisualStoryboardFrame[];
   is_ai_generated: boolean;
+  fallback_used?: boolean;
+  provider_error?: string | null;
+  ai_generated_count?: number;
+  fallback_count?: number;
+  visual_source_summary?: 'ai_generated' | 'mixed' | 'local_illustration_fallback';
   provider: string;
   generated_at: string;
 }
@@ -189,6 +205,7 @@ export interface RenderArtifact {
   revision: number;
   status: 'not_rendered' | 'rendered' | 'package_only' | 'failed';
   encoding_mode: 'ffmpeg_local_mp4' | 'local_package_only';
+  render_profile: RenderProfile;
   video_file_generated: boolean;
   mp4_artifact_ready: boolean;
   mp4_size_bytes: number;
@@ -198,7 +215,14 @@ export interface RenderArtifact {
   scene_frames_assembled: number;
   subtitles_burned_in: boolean;
   narration_mixed_in: boolean;
+  has_audio_stream: boolean;
+  motion_applied: boolean;
+  transitions_applied: boolean;
   verified_mp4: boolean;
+  verified_width: number | null;
+  verified_height: number | null;
+  video_codec: string | null;
+  audio_codec: string | null;
   transition_style: 'cut' | 'fade';
   is_ai_generated_video: false;
   resolution: string;
@@ -682,7 +706,7 @@ export async function createProductionFromStory(
   };
 
   const subs = buildSubtitles(script.scenes);
-  const dims = getDimensionsForAspectRatio(aspectRatio, true);
+  const dims = getDimensionsForAspectRatio(aspectRatio, false);
 
   const prod: ProductionPackage = {
     id: `prod-${randomUUID()}`,
@@ -708,6 +732,7 @@ export async function createProductionFromStory(
       encoding_mode: detectMediaToolchain().ffmpegAvailable
         ? 'ffmpeg_local_mp4'
         : 'local_package_only',
+      render_profile: 'full_hd',
       video_file_generated: false,
       mp4_artifact_ready: false,
       mp4_size_bytes: 0,
@@ -717,11 +742,18 @@ export async function createProductionFromStory(
       scene_frames_assembled: 0,
       subtitles_burned_in: false,
       narration_mixed_in: false,
+      has_audio_stream: false,
+      motion_applied: false,
+      transitions_applied: false,
       verified_mp4: false,
-      transition_style: 'cut',
+      verified_width: null,
+      verified_height: null,
+      video_codec: null,
+      audio_codec: null,
+      transition_style: 'fade',
       is_ai_generated_video: false,
       resolution: `${dims.width}x${dims.height}`,
-      fps: 15,
+      fps: 24,
       codec: 'H.264 / AAC',
       voiceover_track_status: 'placeholder_ambient_only_no_tts',
       subtitles_generated: true,
@@ -738,10 +770,13 @@ export async function createProductionFromStory(
       },
       ffmpeg_recipe: buildFfmpegRecipe({
         aspectRatio,
+        renderProfile: 'full_hd',
         watermarkText,
         watermarkPosition,
         durationSeconds: script.estimated_duration_seconds,
         sceneCount: script.scenes.length,
+        hasNarration: false,
+        transition: 'fade',
       }),
       error_message: null,
       rendered_at: null,
@@ -1073,17 +1108,59 @@ export async function synthesizeProductionNarrationForPackage(
     return structuredClone(productionsById.get(productionId)!);
   }
 
-  // Synchronize scene durations & subtitles to actual measured narration clip durations
-  const timingMap = new Map(res.sceneTimings.map((t) => [t.sceneNumber, t.durationSeconds]));
+  // Synchronize scene durations, cue sheet, subtitles & ambient bed to actual measured narration clip durations
+  const timingMap = new Map(res.sceneTimings.map((t) => [t.sceneNumber, t]));
+  const syncedSceneTimings: AudioSceneTiming[] = [];
+  const rebuiltCueSheet: AudioCueItem[] = [];
+  let cursor = 0;
+
   for (const scene of current.script.scenes) {
     const measured = timingMap.get(scene.scene_number);
-    if (measured && measured >= 1) {
-      scene.duration_seconds = Math.max(1, Math.round(measured * 10) / 10);
+    if (measured && measured.durationSeconds >= 0.4) {
+      scene.duration_seconds = Number(measured.durationSeconds.toFixed(2));
+    }
+    const startSec = Number(cursor.toFixed(2));
+    const endSec = Number((cursor + scene.duration_seconds).toFixed(2));
+    cursor = endSec;
+    if (measured) {
+      syncedSceneTimings.push({
+        scene_number: scene.scene_number,
+        start_seconds: startSec,
+        end_seconds: endSec,
+        duration_seconds: scene.duration_seconds,
+        bytes: measured.bytes,
+        file_name: measured.fileName,
+      });
+    }
+    if (scene.narration.trim()) {
+      rebuiltCueSheet.push({
+        id: `cue-s${scene.scene_number}-n`,
+        scene_number: scene.scene_number,
+        speaker: 'Narrator',
+        text: scene.narration.trim(),
+        start_seconds: startSec,
+        end_seconds: endSec,
+        voice_profile: res.voiceUsed,
+        is_simulated: false,
+      });
+    }
+    for (let i = 0; i < scene.dialogue.length; i += 1) {
+      const dl = scene.dialogue[i];
+      if (!dl.line.trim()) continue;
+      rebuiltCueSheet.push({
+        id: `cue-s${scene.scene_number}-d${i + 1}`,
+        scene_number: scene.scene_number,
+        speaker: dl.speaker || 'Character',
+        text: dl.line.trim(),
+        start_seconds: startSec,
+        end_seconds: endSec,
+        voice_profile: audio.character_voices[dl.speaker] || res.voiceUsed,
+        is_simulated: false,
+      });
     }
   }
-  current.script.estimated_duration_seconds = Number(
-    current.script.scenes.reduce((sum, s) => sum + s.duration_seconds, 0).toFixed(2),
-  );
+  const totalSyncedDur = Number(cursor.toFixed(2));
+  current.script.estimated_duration_seconds = totalSyncedDur;
   const subs = buildSubtitles(current.script.scenes);
   current.render.srt_content = subs.srt;
   current.render.vtt_content = subs.vtt;
@@ -1091,9 +1168,26 @@ export async function synthesizeProductionNarrationForPackage(
   current.render.max_subtitle_cps = subs.maxCharsPerSecond;
   current.render.subtitles_generated = subs.cues.length > 0;
 
+  // Re-synthesize ambient WAV matched to actual narration duration
+  if (detectMediaToolchain().ffmpegAvailable && totalSyncedDur > 0) {
+    const ambientRes = await renderAmbientAudioWav({
+      productionId: current.id,
+      durationSeconds: Math.ceil(totalSyncedDur),
+      preset: audio.bgm_preset,
+    });
+    if (ambientRes.ok) {
+      audio.ambient_wav_ready = true;
+      audio.ambient_wav_bytes = ambientRes.bytes;
+      audio.ambient_error = null;
+    }
+  }
+
   audio.revision += 1;
   audio.voice_settings = res.settings;
   audio.narrator_voice = res.voiceUsed;
+  audio.total_duration_seconds = res.totalDurationSeconds || totalSyncedDur;
+  audio.cue_sheet = rebuiltCueSheet.length > 0 ? rebuiltCueSheet : audio.cue_sheet;
+  audio.scene_timings = syncedSceneTimings;
   audio.narration_status = 'ready';
   audio.narration_audio_ready = true;
   audio.narration_audio_bytes = res.bytes;
@@ -1113,7 +1207,7 @@ export async function synthesizeProductionNarrationForPackage(
 
   logEvent({
     category: 'audio',
-    message: `Synthesized real narration via ${res.providerName} (voice: ${res.voiceUsed}, ${res.totalDurationSeconds}s, ${res.bytes} bytes). Scene timings & subtitles synchronized.`,
+    message: `Synthesized real narration via ${res.providerName} (voice: ${res.voiceUsed}, ${res.totalDurationSeconds}s, ${res.bytes} bytes). Scene timings, cue sheet & subtitles synchronized.`,
     storyId: current.story_id,
     productionId: current.id,
     actor: options?.actor ?? null,
@@ -1129,6 +1223,7 @@ export async function generateVisualStoryboards(
     aspectRatio?: AspectRatio;
     stylePreset?: string;
     providerPreference?: 'auto' | 'local' | 'api';
+    allowFallbackOnError?: boolean;
     actor?: ProductionActor | null;
   },
 ): Promise<ProductionPackage> {
@@ -1154,11 +1249,13 @@ export async function generateVisualStoryboards(
     storyChars = [];
   }
   const charById = new Map(storyChars.map((c) => [c.id, c]));
-  const provider = resolveImageProvider(options?.providerPreference ?? 'auto');
 
   const frames: VisualStoryboardFrame[] = [];
-  let anyAiGenerated = false;
-  let usedProviderId = provider.id;
+  let aiGeneratedCount = 0;
+  let fallbackCount = 0;
+  let anyFallbackUsed = false;
+  let providerError: string | null = null;
+  let usedProviderId = 'visual-local-illustrator';
 
   for (const scene of prod.script.scenes) {
     const sceneChars = scene.character_ids
@@ -1182,8 +1279,27 @@ export async function generateVisualStoryboards(
       includeCaptionBox: true,
     };
 
-    const result = await provider.generate(genInput);
-    if (result.isAiGenerated) anyAiGenerated = true;
+    let outcome;
+    try {
+      outcome = await generateSceneVisualWithMeta(genInput, {
+        preference: options?.providerPreference ?? 'auto',
+        allowFallbackOnError: options?.allowFallbackOnError,
+      });
+    } catch (err) {
+      throw new ProductionError(
+        err instanceof Error ? err.message : 'External AI image provider failed.',
+        502,
+      );
+    }
+
+    const result = outcome.result;
+    if (result.isAiGenerated) {
+      aiGeneratedCount += 1;
+    } else {
+      fallbackCount += 1;
+    }
+    if (outcome.fallbackUsed) anyFallbackUsed = true;
+    if (outcome.providerError && !providerError) providerError = outcome.providerError;
     usedProviderId = result.providerId;
 
     const asset = await saveVisualAssetToLibrary({
@@ -1231,6 +1347,13 @@ export async function generateVisualStoryboards(
     });
   }
 
+  const visualSourceSummary: 'ai_generated' | 'mixed' | 'local_illustration_fallback' =
+    aiGeneratedCount === frames.length && frames.length > 0
+      ? 'ai_generated'
+      : aiGeneratedCount > 0 && fallbackCount > 0
+        ? 'mixed'
+        : 'local_illustration_fallback';
+
   const now = new Date().toISOString();
   prod.aspect_ratio = aspectRatio;
   prod.visuals = {
@@ -1244,7 +1367,12 @@ export async function generateVisualStoryboards(
       text: palette.text,
     },
     frames,
-    is_ai_generated: anyAiGenerated,
+    is_ai_generated: aiGeneratedCount > 0,
+    fallback_used: anyFallbackUsed,
+    provider_error: providerError,
+    ai_generated_count: aiGeneratedCount,
+    fallback_count: fallbackCount,
+    visual_source_summary: visualSourceSummary,
     provider: usedProviderId,
     generated_at: now,
   };
@@ -1255,8 +1383,9 @@ export async function generateVisualStoryboards(
   prod.updated_at = now;
 
   logEvent({
+    level: anyFallbackUsed ? 'warn' : 'info',
     category: 'visual',
-    message: `Generated ${frames.length} scene visual(s) via ${usedProviderId} (${aspectRatio}, ${anyAiGenerated ? 'AI-generated PNG' : 'local illustrated SVG — NOT AI images'}).`,
+    message: `Generated ${frames.length} scene visual(s) via ${usedProviderId} (${aspectRatio}, ${aiGeneratedCount} AI PNG / ${fallbackCount} local SVG fallback).${providerError ? ` Note: ${providerError}` : ''}`,
     storyId: prod.story_id,
     productionId: prod.id,
     actor: options?.actor ?? null,
@@ -1298,7 +1427,17 @@ export async function assignLibraryAssetToScene(
 
   const now = new Date().toISOString();
   prod.visuals.revision += 1;
-  prod.visuals.is_ai_generated = prod.visuals.frames.some((f) => f.is_ai_generated);
+  const aiCount = prod.visuals.frames.filter((f) => f.is_ai_generated).length;
+  const fbCount = prod.visuals.frames.length - aiCount;
+  prod.visuals.is_ai_generated = aiCount > 0;
+  prod.visuals.ai_generated_count = aiCount;
+  prod.visuals.fallback_count = fbCount;
+  prod.visuals.visual_source_summary =
+    aiCount === prod.visuals.frames.length && prod.visuals.frames.length > 0
+      ? 'ai_generated'
+      : aiCount > 0 && fbCount > 0
+        ? 'mixed'
+        : 'local_illustration_fallback';
   invalidateProductionApproval(prod, `Scene ${sceneNumber} reassigned to asset ${asset.id}.`, now);
   prod.updated_at = now;
 
@@ -1313,6 +1452,13 @@ export async function assignLibraryAssetToScene(
   return structuredClone(productionsById.get(prod.id)!);
 }
 
+function meetsFullHdResolution(aspectRatio: AspectRatio, width: number | null, height: number | null): boolean {
+  if (!width || !height) return false;
+  if (aspectRatio === '16:9') return width >= 1920 && height >= 1080;
+  if (aspectRatio === '1:1') return width >= 1080 && height >= 1080;
+  return width >= 1080 && height >= 1920;
+}
+
 export async function renderProductionVideo(
   productionId: string,
   options?: {
@@ -1321,7 +1467,9 @@ export async function renderProductionVideo(
     watermarkOpacity?: number;
     watermarkEnabled?: boolean;
     aspectRatio?: AspectRatio;
+    renderProfile?: RenderProfile;
     transition?: 'cut' | 'fade';
+    enableMotion?: boolean;
     actor?: ProductionActor | null;
   },
 ): Promise<ProductionPackage> {
@@ -1332,6 +1480,7 @@ export async function renderProductionVideo(
     options?.aspectRatio && VALID_ASPECT_RATIOS.has(options.aspectRatio)
       ? options.aspectRatio
       : prod.aspect_ratio;
+  const renderProfile: RenderProfile = options?.renderProfile === 'preview' ? 'preview' : 'full_hd';
   const watermarkText =
     options?.watermarkText !== undefined
       ? cleanStr(options.watermarkText, 60) || 'Behind Our Behaviour'
@@ -1348,13 +1497,14 @@ export async function renderProductionVideo(
     typeof options?.watermarkEnabled === 'boolean'
       ? options.watermarkEnabled
       : prod.render.watermark.enabled;
-  const transition: 'cut' | 'fade' = options?.transition === 'fade' ? 'fade' : 'cut';
+  const transition: 'cut' | 'fade' = options?.transition === 'cut' ? 'cut' : 'fade';
+  const enableMotion = options?.enableMotion !== false;
 
   const subs = buildSubtitles(prod.script.scenes);
   const bgmPreset = prod.audio?.bgm_preset ?? getPresetForGenre(prod.story_genre);
   const bgmVolume = prod.audio?.bgm_volume ?? 0.35;
   const toolchain = detectMediaToolchain();
-  const dims = getDimensionsForAspectRatio(aspectRatio, true);
+  const dims = getDimensionsForAspectRatio(aspectRatio, renderProfile === 'preview');
 
   let videoGenerated = false;
   let mp4Bytes = 0;
@@ -1363,13 +1513,20 @@ export async function renderProductionVideo(
   let sceneFramesAssembled = 0;
   let subtitlesBurnedIn = false;
   let narrationMixedIn = false;
+  let hasAudioStream = false;
+  let motionApplied = false;
+  let transitionsApplied = false;
   let verifiedMp4 = false;
+  let verifiedWidth: number | null = null;
+  let verifiedHeight: number | null = null;
+  let videoCodec: string | null = null;
+  let audioCodec: string | null = null;
   let errorMessage: string | null = null;
   let status: RenderArtifact['status'] = 'package_only';
   let encodingMode: RenderArtifact['encoding_mode'] = 'local_package_only';
 
   if (toolchain.ffmpegAvailable) {
-    // Load real per-scene visual assets (PNG or layered SVG illustration)
+    // Load real per-scene visual assets (AI PNG or layered SVG illustration)
     const sceneInputs = await Promise.all(
       prod.script.scenes.map(async (s) => {
         const frame = prod.visuals?.frames.find((f) => f.scene_number === s.scene_number);
@@ -1400,7 +1557,9 @@ export async function renderProductionVideo(
       }),
     );
 
-    const hasRealNarration = Boolean(prod.audio?.narration_audio_ready && prod.audio?.narration_audio_file);
+    const hasRealNarration = Boolean(
+      prod.audio?.narration_audio_ready && prod.audio.is_actual_narration && prod.audio?.narration_audio_file,
+    );
     const result = await renderMp4Video({
       productionId: prod.id,
       storyTitle: prod.story_title,
@@ -1408,6 +1567,7 @@ export async function renderProductionVideo(
       disclosureLabel: prod.disclosure_label,
       srtContent: subs.srt,
       aspectRatio,
+      renderProfile,
       durationSeconds: prod.script.estimated_duration_seconds,
       watermarkText: watermarkEnabled ? watermarkText : '',
       watermarkPosition,
@@ -1417,6 +1577,7 @@ export async function renderProductionVideo(
       narrationAudioFileName: hasRealNarration ? prod.audio!.narration_audio_file : null,
       includeAmbientBed: true,
       transition,
+      enableMotion,
       scenes: sceneInputs,
     });
     if (result.ok) {
@@ -1427,7 +1588,14 @@ export async function renderProductionVideo(
       sceneFramesAssembled = result.sceneFramesAssembled;
       subtitlesBurnedIn = result.subtitlesBurnedIn;
       narrationMixedIn = result.narrationMixedIn;
+      hasAudioStream = result.hasAudioStream;
+      motionApplied = result.motionApplied;
+      transitionsApplied = result.transitionsApplied;
       verifiedMp4 = result.verifiedMp4;
+      verifiedWidth = result.width;
+      verifiedHeight = result.height;
+      videoCodec = result.videoCodec;
+      audioCodec = result.audioCodec;
       status = 'rendered';
       encodingMode = 'ffmpeg_local_mp4';
     } else {
@@ -1437,7 +1605,22 @@ export async function renderProductionVideo(
   }
 
   const now = new Date().toISOString();
-  const isNarratedComplete = Boolean(videoGenerated && narrationMixedIn && verifiedMp4);
+  const actualW = verifiedWidth ?? dims.width;
+  const actualH = verifiedHeight ?? dims.height;
+  const hasAllSceneVisuals = Boolean(
+    prod.visuals &&
+      prod.visuals.frames.length === prod.script.scenes.length &&
+      prod.visuals.frames.every((f) => f.svg_ready && f.asset_source !== 'placeholder_card'),
+  );
+  const isNarratedComplete = Boolean(
+    videoGenerated &&
+      narrationMixedIn &&
+      verifiedMp4 &&
+      hasAudioStream &&
+      hasAllSceneVisuals &&
+      subs.cues.length > 0 &&
+      meetsFullHdResolution(aspectRatio, actualW, actualH),
+  );
   prod.aspect_ratio = aspectRatio;
   prod.production_stage_state = isNarratedComplete
     ? 'completed_narrated_video'
@@ -1448,6 +1631,7 @@ export async function renderProductionVideo(
     revision: prod.render.revision + 1,
     status,
     encoding_mode: encodingMode,
+    render_profile: renderProfile,
     video_file_generated: videoGenerated,
     mp4_artifact_ready: videoGenerated,
     mp4_size_bytes: mp4Bytes,
@@ -1461,12 +1645,19 @@ export async function renderProductionVideo(
     scene_frames_assembled: sceneFramesAssembled,
     subtitles_burned_in: subtitlesBurnedIn,
     narration_mixed_in: narrationMixedIn,
+    has_audio_stream: hasAudioStream,
+    motion_applied: motionApplied,
+    transitions_applied: transitionsApplied,
     verified_mp4: verifiedMp4,
+    verified_width: verifiedWidth,
+    verified_height: verifiedHeight,
+    video_codec: videoCodec,
+    audio_codec: audioCodec,
     transition_style: transition,
     is_ai_generated_video: false,
-    resolution: `${dims.width}x${dims.height}`,
-    fps: 15,
-    codec: 'H.264 / AAC',
+    resolution: `${actualW}x${actualH}`,
+    fps: renderProfile === 'preview' ? 15 : 24,
+    codec: videoCodec && audioCodec ? `${videoCodec.toUpperCase()} / ${audioCodec.toUpperCase()}` : 'H.264 / AAC',
     voiceover_track_status: narrationMixedIn
       ? 'narrated_with_ambient_bed'
       : 'placeholder_ambient_only_no_tts',
@@ -1484,10 +1675,13 @@ export async function renderProductionVideo(
     },
     ffmpeg_recipe: buildFfmpegRecipe({
       aspectRatio,
+      renderProfile,
       watermarkText,
       watermarkPosition,
       durationSeconds: prod.script.estimated_duration_seconds,
       sceneCount: prod.script.scenes.length,
+      hasNarration: narrationMixedIn,
+      transition,
     }),
     error_message: errorMessage,
     rendered_at: now,
@@ -1500,9 +1694,9 @@ export async function renderProductionVideo(
     level: status === 'failed' ? 'error' : 'info',
     category: 'render',
     message: isNarratedComplete
-      ? `Composed completed narrated MP4 (${sceneFramesAssembled} scenes, narration mixed, ${mp4Bytes} bytes, ${mp4Duration}s, ${dims.width}x${dims.height}).`
+      ? `Composed completed narrated MP4 (${sceneFramesAssembled} scenes, narration mixed, ${mp4Bytes} bytes, ${mp4Duration}s, ${actualW}x${actualH}, motion: ${motionApplied}, transition: ${transition}).`
       : videoGenerated
-        ? `Rendered storyboard preview MP4 (${sceneFramesAssembled} scenes, ${mp4Bytes} bytes, ${mp4Duration}s, ${dims.width}x${dims.height}; ambient audio only, NO TTS narration).`
+        ? `Rendered storyboard preview MP4 (${sceneFramesAssembled} scenes, ${mp4Bytes} bytes, ${mp4Duration}s, ${actualW}x${actualH}; ${narrationMixedIn ? 'narration mixed' : 'ambient audio only, NO TTS narration'}).`
         : `Render package created without MP4 (mode: ${encodingMode}${errorMessage ? `, error: ${errorMessage}` : ', FFmpeg unavailable'}).`,
     storyId: prod.story_id,
     productionId: prod.id,
@@ -1510,7 +1704,7 @@ export async function renderProductionVideo(
   });
 
   await runProductionQC(prod.id, options?.actor ?? null);
-  return structuredClone(productionsById.get(prod.id)!);
+  return structuredClone(productionsById.get(productionId)!);
 }
 
 export async function runProductionQC(
@@ -1627,32 +1821,46 @@ export async function runProductionQC(
       : 'No subtitle cues generated.',
   });
 
-  // 7. Audio mix ready
+  // 7. Audio mix ready (honestly reports real TTS narration vs mock cue sheet)
   const audioOk = Boolean(prod.audio && prod.audio.cue_sheet.length > 0);
+  const realNarrationReady = Boolean(
+    prod.audio?.narration_audio_ready && prod.audio?.is_actual_narration && prod.audio.narration_duration_seconds >= 2,
+  );
   checks.push({
     id: 'audio_mix_ready',
-    label: 'Audio cue sheet & ambient bed',
-    status: !audioOk ? 'fail' : prod.audio?.is_simulated_voice ? 'warn' : 'pass',
+    label: 'Audio narration & ambient bed',
+    status: !audioOk ? 'fail' : realNarrationReady ? 'pass' : 'warn',
     blocking: !audioOk,
     message: !audioOk
       ? 'Audio stage has not been generated yet.'
-      : prod.audio?.ambient_wav_ready
-        ? `Real ambient WAV (${prod.audio.ambient_wav_bytes} bytes) ready; voiceover is a mock cue sheet awaiting TTS.`
-        : 'Audio cue sheet ready; ambient WAV not synthesized.',
+      : realNarrationReady
+        ? `Real TTS narration ready (${prod.audio!.narration_provider_id}, voice: ${prod.audio!.narrator_voice}, ${prod.audio!.narration_duration_seconds}s)${prod.audio!.ambient_wav_ready ? ` + ambient bed (${prod.audio!.ambient_wav_bytes} bytes)` : ''}.`
+        : prod.audio?.ambient_wav_ready
+          ? `Ambient WAV (${prod.audio.ambient_wav_bytes} bytes) ready; NO real TTS narration synthesized (${prod.audio.narration_error || 'awaiting TTS provider'}).`
+          : 'Audio cue sheet ready; neither real narration nor ambient WAV is available.',
   });
 
-  // 8. Visual storyboards complete
+  // 8. Visual storyboards / AI scene imagery complete
   const allFrames = Boolean(
-    prod.visuals && prod.visuals.frames.length === prod.script.scenes.length && prod.visuals.frames.every((f) => f.svg_ready),
+    prod.visuals &&
+      prod.visuals.frames.length === prod.script.scenes.length &&
+      prod.visuals.frames.every((f) => f.svg_ready && f.asset_source !== 'placeholder_card'),
   );
+  const aiFramesCount = prod.visuals?.frames.filter((f) => f.is_ai_generated).length ?? 0;
+  const totalFrames = prod.visuals?.frames.length ?? 0;
+  const allAiImages = allFrames && totalFrames > 0 && aiFramesCount === totalFrames;
   checks.push({
     id: 'visual_storyboard_complete',
-    label: 'Visual storyboards cover all scenes',
-    status: !allFrames ? 'fail' : 'warn',
+    label: 'Scene visuals cover all scenes',
+    status: !allFrames ? 'fail' : allAiImages ? 'pass' : 'warn',
     blocking: !allFrames,
-    message: allFrames
-      ? `${prod.visuals!.frames.length}/${prod.script.scenes.length} SVG storyboard previews ready (not AI-generated video imagery).`
-      : 'Generate visual storyboards for all scenes before approval.',
+    message: !allFrames
+      ? 'Generate valid scene visuals (not placeholder cards) for all scenes before approval.'
+      : allAiImages
+        ? `${totalFrames}/${prod.script.scenes.length} AI-generated scene PNG images ready.`
+        : aiFramesCount > 0
+          ? `${aiFramesCount} AI PNG(s) + ${totalFrames - aiFramesCount} local SVG fallback illustration(s) ready.`
+          : `${totalFrames}/${prod.script.scenes.length} local SVG fallback illustrations ready (NOT AI-generated imagery).`,
   });
 
   // 9. Brand watermark
@@ -1701,17 +1909,36 @@ export async function runProductionQC(
   } else if (prod.audio.narration_duration_seconds < 2) {
     readinessBlockers.push('Narration audio is excessively short (< 2 seconds).');
   }
+  if (!allFrames) {
+    readinessBlockers.push('Scene visuals do not cover all scenes with valid artwork (placeholder cards are blocked).');
+  } else if (!allAiImages) {
+    readinessWarnings.push(
+      aiFramesCount > 0
+        ? `Mixed visuals: ${aiFramesCount}/${totalFrames} scenes are AI-generated PNGs; remaining scenes use local SVG illustration fallback.`
+        : 'Scene visuals use local SVG illustration fallback — NOT external AI-generated imagery.',
+    );
+  }
+  if (!subsReady) {
+    readinessBlockers.push('Valid subtitles (SRT/VTT) have not been generated.');
+  }
   if (!prod.render.mp4_artifact_ready || !prod.render.verified_mp4) {
     readinessBlockers.push('No verified composed MP4 video artifact is ready.');
-  } else if (!prod.render.narration_mixed_in) {
-    readinessBlockers.push('Rendered MP4 does not yet contain the synthesized narration audio track.');
-  }
-  if (!allFrames) {
-    readinessBlockers.push('Scene visuals do not cover all scenes in the script.');
-  } else if (!prod.visuals?.is_ai_generated) {
-    readinessWarnings.push(
-      'Scene visuals use local SVG illustrations (no external AI image-generation provider connected).',
-    );
+  } else {
+    if (!prod.render.has_audio_stream || !prod.render.narration_mixed_in) {
+      readinessBlockers.push('Rendered MP4 does not contain the verified synthesized narration audio stream.');
+    }
+    if (
+      !meetsFullHdResolution(
+        prod.aspect_ratio,
+        prod.render.verified_width,
+        prod.render.verified_height,
+      )
+    ) {
+      const target = getDimensionsForAspectRatio(prod.aspect_ratio, false);
+      readinessBlockers.push(
+        `Rendered MP4 resolution (${prod.render.resolution}) is below Full HD target (${target.width}x${target.height}). Render using the Full HD profile.`,
+      );
+    }
   }
 
   const now = new Date().toISOString();
@@ -1945,12 +2172,16 @@ export async function composeFullProductionVideo(
   productionId: string,
   options?: {
     aspectRatio?: AspectRatio;
+    renderProfile?: RenderProfile;
     transition?: 'cut' | 'fade';
+    enableMotion?: boolean;
     watermarkText?: string;
     watermarkPosition?: WatermarkPosition;
     watermarkOpacity?: number;
     watermarkEnabled?: boolean;
     voiceSettings?: Partial<VoiceSettings>;
+    visualProviderPreference?: 'auto' | 'local' | 'api';
+    ttsProviderPreference?: 'auto' | 'elevenlabs' | 'openai';
     actor?: ProductionActor | null;
   },
 ): Promise<ProductionPackage> {
@@ -1960,6 +2191,7 @@ export async function composeFullProductionVideo(
   if (!existing.visuals || existing.visuals.frames.length !== existing.script.scenes.length) {
     await generateVisualStoryboards(productionId, {
       aspectRatio: options?.aspectRatio ?? existing.aspect_ratio,
+      providerPreference: options?.visualProviderPreference ?? 'auto',
       actor: options?.actor,
     });
   }
@@ -1967,13 +2199,17 @@ export async function composeFullProductionVideo(
     await generateAudioProduction(productionId, { actor: options?.actor });
   }
   // Attempt real TTS narration (honestly remains unavailable if no provider configured)
+  // Also synchronizes scene durations, cue sheet, subtitles & ambient WAV bed when narration succeeds
   await synthesizeProductionNarrationForPackage(productionId, {
     voiceSettings: options?.voiceSettings,
+    providerPreference: options?.ttsProviderPreference ?? 'auto',
     actor: options?.actor,
   });
   return renderProductionVideo(productionId, {
     aspectRatio: options?.aspectRatio,
+    renderProfile: options?.renderProfile ?? 'full_hd',
     transition: options?.transition ?? 'fade',
+    enableMotion: options?.enableMotion !== false,
     watermarkText: options?.watermarkText,
     watermarkPosition: options?.watermarkPosition,
     watermarkOpacity: options?.watermarkOpacity,

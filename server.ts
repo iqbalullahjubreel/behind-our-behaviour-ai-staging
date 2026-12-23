@@ -68,6 +68,8 @@ import {
 } from './src/server/stories.js';
 import { LogCategory, LogLevel, listLogs, logEvent } from './src/server/logger.js';
 import { getProviderRegistryStatus, getPublishingAdapterStatuses } from './src/server/providers.js';
+import { getTtsProviderAvailability } from './src/server/narration.js';
+import { getImageProviderAvailability } from './src/server/visualAssets.js';
 import { readMediaBuffer } from './src/server/media.js';
 import {
   ProductionError,
@@ -984,7 +986,13 @@ export function createApp(options?: {
 
   // --- Integrated Production Studio API (Stages 4–12) ---
   app.get('/api/providers', requireAuth, requirePermission('production:read'), (_req, res) => {
-    return res.json(getProviderRegistryStatus());
+    return res.json({
+      ...getProviderRegistryStatus(),
+      providerAvailability: {
+        tts: getTtsProviderAvailability(),
+        imageGen: getImageProviderAvailability(),
+      },
+    });
   });
 
   app.get('/api/creative/options', requireAuth, requirePermission('production:read'), (_req, res) => {
@@ -992,6 +1000,10 @@ export function createApp(options?: {
       options: CREATIVE_OPTIONS,
       defaultVoice: DEFAULT_VOICE_SETTINGS,
       providers: getProviderRegistryStatus(),
+      providerAvailability: {
+        tts: getTtsProviderAvailability(),
+        imageGen: getImageProviderAvailability(),
+      },
     });
   });
 
@@ -1289,6 +1301,8 @@ export function createApp(options?: {
           aspectRatio: body.aspectRatio,
           stylePreset: body.stylePreset,
           providerPreference: body.providerPreference,
+          allowFallbackOnError:
+            typeof body.allowFallbackOnError === 'boolean' ? body.allowFallbackOnError : undefined,
           actor,
         });
         return res.json(updated);
@@ -1366,7 +1380,9 @@ export function createApp(options?: {
         const actor = req.auth ? { userId: req.auth.user.id, role: req.auth.user.role } : null;
         const updated = await renderProductionVideo(req.params.productionId, {
           aspectRatio: body.aspectRatio,
-          transition: body.transition === 'fade' ? 'fade' : 'cut',
+          renderProfile: body.renderProfile === 'preview' ? 'preview' : 'full_hd',
+          transition: body.transition === 'cut' ? 'cut' : 'fade',
+          enableMotion: typeof body.enableMotion === 'boolean' ? body.enableMotion : true,
           watermarkText: body.watermarkText,
           watermarkPosition: body.watermarkPosition,
           watermarkOpacity: body.watermarkOpacity,
@@ -1394,12 +1410,16 @@ export function createApp(options?: {
         const actor = req.auth ? { userId: req.auth.user.id, role: req.auth.user.role } : null;
         const updated = await composeFullProductionVideo(req.params.productionId, {
           aspectRatio: body.aspectRatio,
+          renderProfile: body.renderProfile === 'preview' ? 'preview' : 'full_hd',
           transition: body.transition === 'cut' ? 'cut' : 'fade',
+          enableMotion: typeof body.enableMotion === 'boolean' ? body.enableMotion : true,
           watermarkText: body.watermarkText,
           watermarkPosition: body.watermarkPosition,
           watermarkOpacity: body.watermarkOpacity,
           watermarkEnabled: body.watermarkEnabled,
           voiceSettings: body.voiceSettings && typeof body.voiceSettings === 'object' ? body.voiceSettings : undefined,
+          visualProviderPreference: body.visualProviderPreference,
+          ttsProviderPreference: body.ttsProviderPreference,
           actor,
         });
         return res.json(updated);

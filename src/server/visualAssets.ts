@@ -354,7 +354,16 @@ export class OpenAiCompatibleImageProvider implements ImageGenerationProvider {
     const charDesc = input.characters
       .map((c) => `${c.name}: ${c.visual_appearance || 'faceless silhouette'}`)
       .join('; ');
-    const fullPrompt = `${input.prompt}. Cinematic faceless ${input.genre} mood (${input.mood}) at ${input.location}. Characters (keep consistent): ${charDesc || 'no visible face'}. No text or watermark inside image.`;
+    const fullPrompt = [
+      `Scene ${input.sceneNumber}/${input.totalScenes} of "${input.storyTitle}".`,
+      `Action & event: ${input.prompt}.`,
+      `Environment & location: ${input.location}.`,
+      `Emotion & mood: ${input.mood}.`,
+      `Genre aesthetic: cinematic faceless ${input.genre} short-form vertical storytelling, realistic moody lighting, high contrast, film grain.`,
+      `Camera framing: ${input.cameraDirection || 'cinematic medium shot'}.`,
+      `Recurring characters (maintain consistent appearance across scenes): ${charDesc || 'no visible face, silhouette framing'}.`,
+      'No text, no captions, no speech bubbles, no watermark, no logos inside image.',
+    ].join(' ');
 
     const res = await fetch(`${baseUrl}/images/generations`, {
       method: 'POST',
@@ -396,10 +405,60 @@ export class OpenAiCompatibleImageProvider implements ImageGenerationProvider {
   }
 }
 
+export interface ImageProviderAvailability {
+  configured: boolean;
+  providerId: string;
+  providerName: string;
+  isAiProvider: boolean;
+  missingEnvVars: string[];
+  model: string | null;
+  note: string;
+}
+
 let customImageProviderForTests: ImageGenerationProvider | null = null;
 
 export function setImageProviderForTests(provider: ImageGenerationProvider | null): void {
   customImageProviderForTests = provider;
+}
+
+export function getImageProviderAvailability(
+  env: NodeJS.ProcessEnv = process.env,
+): ImageProviderAvailability {
+  if (customImageProviderForTests) {
+    const ok = customImageProviderForTests.isConfigured(env);
+    return {
+      configured: ok && customImageProviderForTests.isAiProvider,
+      providerId: customImageProviderForTests.id,
+      providerName: customImageProviderForTests.name,
+      isAiProvider: customImageProviderForTests.isAiProvider,
+      missingEnvVars: ok ? [] : ['IMAGE_GEN_API_KEY'],
+      model: env.IMAGE_GEN_MODEL?.trim() || 'custom-test-provider',
+      note: customImageProviderForTests.isAiProvider
+        ? `Connected to ${customImageProviderForTests.name}.`
+        : 'Using local SVG illustration fallback — NOT AI-generated imagery.',
+    };
+  }
+  const remote = new OpenAiCompatibleImageProvider();
+  if (remote.isConfigured(env)) {
+    return {
+      configured: true,
+      providerId: remote.id,
+      providerName: remote.name,
+      isAiProvider: true,
+      missingEnvVars: [],
+      model: env.IMAGE_GEN_MODEL?.trim() || 'gpt-image-1',
+      note: 'External AI image generation is configured on the server.',
+    };
+  }
+  return {
+    configured: false,
+    providerId: 'visual-local-illustrator',
+    providerName: 'Local Illustrated SVG Scene Generator (Fallback)',
+    isAiProvider: false,
+    missingEnvVars: ['IMAGE_GEN_API_KEY'],
+    model: null,
+    note: 'IMAGE_GEN_API_KEY is not configured. Scenes use local SVG illustrations as a clearly labelled fallback — NOT AI-generated imagery.',
+  };
 }
 
 export function resolveImageProvider(
@@ -412,6 +471,65 @@ export function resolveImageProvider(
   if (preference === 'local') return local;
   if (preference === 'api') return remote;
   return remote.isConfigured(env) ? remote : local;
+}
+
+export interface SceneVisualGenerationOutcome {
+  result: ImageGenerationResult;
+  fallbackUsed: boolean;
+  providerError: string | null;
+}
+
+/**
+ * Generates a single scene visual while honestly recording whether a local SVG fallback was used
+ * due to a missing key or external provider error. Never masks failures as AI-generated imagery.
+ */
+export async function generateSceneVisualWithMeta(
+  input: ImageGenerationInput,
+  options?: {
+    preference?: 'auto' | 'local' | 'api';
+    allowFallbackOnError?: boolean;
+    env?: NodeJS.ProcessEnv;
+  },
+): Promise<SceneVisualGenerationOutcome> {
+  const env = options?.env ?? process.env;
+  const pref = options?.preference ?? 'auto';
+  const allowFallback = options?.allowFallbackOnError ?? pref !== 'api';
+  const provider = resolveImageProvider(pref, env);
+
+  if (pref === 'api' && !provider.isConfigured(env)) {
+    throw new Error('External AI image provider is not configured (missing IMAGE_GEN_API_KEY).');
+  }
+
+  if (pref === 'auto' && !provider.isAiProvider) {
+    const localResult = await provider.generate(input, env);
+    return {
+      result: localResult,
+      fallbackUsed: true,
+      providerError:
+        'No external AI image provider configured (missing IMAGE_GEN_API_KEY). Using local SVG illustration fallback — NOT AI-generated imagery.',
+    };
+  }
+
+  try {
+    const result = await provider.generate(input, env);
+    return {
+      result,
+      fallbackUsed: !result.isAiGenerated && pref !== 'local',
+      providerError: null,
+    };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'External image generation failed.';
+    if (!allowFallback) {
+      throw new Error(message);
+    }
+    const local = new LocalIllustratedSceneProvider();
+    const fallbackResult = await local.generate(input);
+    return {
+      result: fallbackResult,
+      fallbackUsed: true,
+      providerError: `AI image provider failed (${message}). Used local SVG illustration fallback — NOT AI-generated imagery.`,
+    };
+  }
 }
 
 export async function saveVisualAssetToLibrary(input: {

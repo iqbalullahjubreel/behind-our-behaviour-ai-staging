@@ -302,10 +302,77 @@ export class UnavailableTtsProvider implements TtsNarrationProvider {
   }
 }
 
+export interface TtsProviderAvailability {
+  configured: boolean;
+  providerId: string;
+  providerName: string;
+  defaultVoice: string;
+  voiceGender: 'male' | 'female' | 'neutral';
+  voiceStyle: string;
+  missingEnvVars: string[];
+  note: string;
+}
+
 let customTtsProviderForTests: TtsNarrationProvider | null = null;
 
 export function setTtsProviderForTests(provider: TtsNarrationProvider | null): void {
   customTtsProviderForTests = provider;
+}
+
+export function getTtsProviderAvailability(
+  env: NodeJS.ProcessEnv = process.env,
+): TtsProviderAvailability {
+  if (customTtsProviderForTests) {
+    const ok = customTtsProviderForTests.isConfigured(env);
+    return {
+      configured: ok,
+      providerId: customTtsProviderForTests.id,
+      providerName: customTtsProviderForTests.name,
+      defaultVoice: DEFAULT_VOICE_SETTINGS.voiceId,
+      voiceGender: DEFAULT_VOICE_SETTINGS.gender,
+      voiceStyle: DEFAULT_VOICE_SETTINGS.style,
+      missingEnvVars: ok ? [] : ['ELEVENLABS_API_KEY', 'OPENAI_API_KEY'],
+      note: ok
+        ? `Connected to ${customTtsProviderForTests.name}.`
+        : 'No TTS provider configured. Ambient audio is never substituted for spoken narration.',
+    };
+  }
+  const eleven = new ElevenLabsTtsProvider();
+  if (eleven.isConfigured(env)) {
+    return {
+      configured: true,
+      providerId: eleven.id,
+      providerName: eleven.name,
+      defaultVoice: env.ELEVENLABS_VOICE_ID?.trim() || 'pNInz6obpgDQGcFmaJgB',
+      voiceGender: 'male',
+      voiceStyle: DEFAULT_VOICE_SETTINGS.style,
+      missingEnvVars: [],
+      note: 'ElevenLabs calm deep male narration is configured on the server.',
+    };
+  }
+  const openai = new OpenAiTtsProvider();
+  if (openai.isConfigured(env)) {
+    return {
+      configured: true,
+      providerId: openai.id,
+      providerName: openai.name,
+      defaultVoice: 'onyx',
+      voiceGender: 'male',
+      voiceStyle: DEFAULT_VOICE_SETTINGS.style,
+      missingEnvVars: [],
+      note: 'OpenAI TTS calm deep male narration (onyx) is configured on the server.',
+    };
+  }
+  return {
+    configured: false,
+    providerId: 'tts-unavailable',
+    providerName: 'No TTS Provider Configured',
+    defaultVoice: DEFAULT_VOICE_SETTINGS.voiceId,
+    voiceGender: DEFAULT_VOICE_SETTINGS.gender,
+    voiceStyle: DEFAULT_VOICE_SETTINGS.style,
+    missingEnvVars: ['ELEVENLABS_API_KEY', 'OPENAI_API_KEY'],
+    note: 'No external TTS provider is configured. Set ELEVENLABS_API_KEY or OPENAI_API_KEY on the server. Ambient background audio is never substituted for narration.',
+  };
 }
 
 export function resolveTtsProvider(

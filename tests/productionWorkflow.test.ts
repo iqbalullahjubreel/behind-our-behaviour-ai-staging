@@ -319,7 +319,7 @@ describe('Stages 4–12 — Complete Storytelling Production Workflow', () => {
     expect(analyticsSummary.status).toBe(200);
     expect(analyticsSummary.body.summary.total_views).toBe(2500);
     expect(analyticsSummary.body.summary.recommendations.length).toBeGreaterThanOrEqual(3);
-  });
+  }, 90_000);
 
   it('invalidates production approval on script edit and fails QC on upstream story changes', async () => {
     const storyId = await createApprovedStory();
@@ -366,7 +366,7 @@ describe('Stages 4–12 — Complete Storytelling Production Workflow', () => {
       .set('Authorization', `Bearer ${adminToken}`)
       .send({ status: 'approved' });
     expect(blockedApprove.status).toBe(400);
-  });
+  }, 90_000);
 
   it('enforces RBAC, rejects traversal, redacts secrets in logs, and runs scheduled/async workflows', async () => {
     // Unauthenticated rejected

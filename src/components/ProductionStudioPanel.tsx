@@ -161,6 +161,14 @@ interface ProductionPackage {
       voice_profile: string;
       is_simulated: boolean;
     }>;
+    scene_timings?: Array<{
+      scene_number: number;
+      start_seconds: number;
+      end_seconds: number;
+      duration_seconds: number;
+      bytes: number;
+      file_name: string;
+    }>;
     ambient_wav_ready: boolean;
     ambient_wav_bytes: number;
     ambient_error: string | null;
@@ -202,6 +210,11 @@ interface ProductionPackage {
       is_ai_generated: boolean;
     }>;
     is_ai_generated: boolean;
+    fallback_used?: boolean;
+    provider_error?: string | null;
+    ai_generated_count?: number;
+    fallback_count?: number;
+    visual_source_summary?: 'ai_generated' | 'mixed' | 'local_illustration_fallback';
     provider: string;
     generated_at: string;
   } | null;
@@ -210,16 +223,24 @@ interface ProductionPackage {
     revision: number;
     status: string;
     encoding_mode: string;
+    render_profile?: 'full_hd' | 'preview';
     video_file_generated: boolean;
     mp4_artifact_ready: boolean;
     mp4_size_bytes: number;
     mp4_duration_seconds: number;
     render_kind: 'storyboard_preview_mp4' | 'completed_narrated_mp4' | 'package_only';
-    visual_assembly_mode: 'scene_svg_sequence' | 'placeholder_card' | 'none';
+    visual_assembly_mode: 'scene_image_sequence' | 'scene_svg_sequence' | 'placeholder_card' | 'none';
     scene_frames_assembled: number;
     subtitles_burned_in: boolean;
     narration_mixed_in?: boolean;
+    has_audio_stream?: boolean;
+    motion_applied?: boolean;
+    transitions_applied?: boolean;
     verified_mp4?: boolean;
+    verified_width?: number | null;
+    verified_height?: number | null;
+    video_codec?: string | null;
+    audio_codec?: string | null;
     transition_style?: 'cut' | 'fade';
     is_ai_generated_video: boolean;
     resolution: string;
@@ -386,6 +407,12 @@ export function ProductionStudioPanel({
   const [wmPos, setWmPos] = useState<WatermarkPosition>('bottom-right');
   const [wmOpacity, setWmOpacity] = useState(0.72);
   const [renderTransition, setRenderTransition] = useState<'cut' | 'fade'>('fade');
+  const [renderProfile, setRenderProfile] = useState<'full_hd' | 'preview'>('full_hd');
+  const [enableMotion, setEnableMotion] = useState(true);
+  const [providerAvailability, setProviderAvailability] = useState<{
+    tts?: { configured: boolean; providerName: string; defaultVoice: string; missingEnvVars: string[]; note: string };
+    imageGen?: { configured: boolean; providerName: string; isAiProvider: boolean; missingEnvVars: string[]; note: string };
+  } | null>(null);
 
   // Creative Concept Lab state
   const [conceptLabOpen, setConceptLabOpen] = useState(false);
@@ -489,17 +516,19 @@ export function ProductionStudioPanel({
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [storiesRes, prodsRes, pubRes, assetsRes] = await Promise.all([
+      const [storiesRes, prodsRes, pubRes, assetsRes, creativeRes] = await Promise.all([
         apiFetch('/api/stories'),
         apiFetch('/api/productions'),
         apiFetch('/api/publishing'),
         apiFetch('/api/assets'),
+        apiFetch('/api/creative/options'),
       ]);
-      const [storiesData, prodsData, pubData, assetsData] = await Promise.all([
+      const [storiesData, prodsData, pubData, assetsData, creativeData] = await Promise.all([
         storiesRes.json(),
         prodsRes.json(),
         pubRes.json(),
         assetsRes.json(),
+        creativeRes.json(),
       ]);
 
       if (storiesRes.ok && Array.isArray(storiesData.stories)) {
@@ -525,6 +554,9 @@ export function ProductionStudioPanel({
       }
       if (assetsRes.ok && Array.isArray(assetsData.assets)) {
         setLibraryAssets(assetsData.assets);
+      }
+      if (creativeRes.ok && creativeData.providerAvailability) {
+        setProviderAvailability(creativeData.providerAvailability);
       }
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Failed to load Production Studio data.');
@@ -961,7 +993,9 @@ export function ProductionStudioPanel({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           aspectRatio,
+          renderProfile,
           transition: renderTransition,
+          enableMotion,
           watermarkEnabled: wmEnabled,
           watermarkText: wmText,
           watermarkPosition: wmPos,
@@ -979,8 +1013,8 @@ export function ProductionStudioPanel({
       replaceProduction(data);
       onNotice(
         data.production_stage_state === 'completed_narrated_video'
-          ? `Composed completed narrated video (${data.render.mp4_duration_seconds}s) and ran QC.`
-          : `Composed storyboard preview MP4 (no real narration audio available yet).`,
+          ? `Composed completed narrated video (${data.render.resolution}, ${data.render.mp4_duration_seconds}s) and ran QC.`
+          : `Composed storyboard preview MP4 (${data.render.resolution}; ${data.render.narration_mixed_in ? 'below Full HD or missing requirements' : 'no real TTS narration available'}).`,
         data.production_stage_state === 'completed_narrated_video' ? 'success' : 'warning',
       );
     } catch (err) {
@@ -1003,7 +1037,15 @@ export function ProductionStudioPanel({
       if (!res.ok) throw new Error(data.error || 'Storyboard generation failed.');
       replaceProduction(data);
       void loadData();
-      onNotice(`Generated ${data.visuals.frames.length} layered scene illustrations (${aspectRatio}) and saved them to the Asset Library.`);
+      const aiCount = Number(data.visuals?.ai_generated_count ?? 0);
+      const fbCount = Number(data.visuals?.fallback_count ?? 0);
+      const isFallback = Boolean(data.visuals?.fallback_used || fbCount > 0);
+      onNotice(
+        aiCount === data.visuals.frames.length && data.visuals.frames.length > 0
+          ? `Generated ${aiCount} AI scene PNG image(s) (${aspectRatio}) and saved them to the Asset Library.`
+          : `Generated ${aiCount} AI PNG / ${fbCount} local SVG fallback illustration(s) (${aspectRatio}).`,
+        isFallback ? 'warning' : 'success',
+      );
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Storyboard generation failed.');
     } finally {
@@ -1020,7 +1062,9 @@ export function ProductionStudioPanel({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           aspectRatio,
+          renderProfile,
           transition: renderTransition,
+          enableMotion,
           watermarkEnabled: wmEnabled,
           watermarkText: wmText,
           watermarkPosition: wmPos,
@@ -1769,12 +1813,27 @@ export function ProductionStudioPanel({
                     </button>
                   </div>
 
+                  {providerAvailability?.tts && !providerAvailability.tts.configured && (
+                    <div className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-950">
+                      <strong>TTS Narration Unavailable:</strong> {providerAvailability.tts.note}
+                    </div>
+                  )}
+
                   {narrationBlobUrl && activeProduction.audio?.narration_audio_ready && (
-                    <div className="rounded-md border border-emerald-200 bg-white p-3">
-                      <div className="mb-1.5 text-xs font-medium text-emerald-900">
-                        Real TTS Narration Audio ({activeProduction.audio.narration_provider_id}, {activeProduction.audio.narration_duration_seconds}s)
+                    <div className="rounded-md border border-emerald-200 bg-white p-3 space-y-2">
+                      <div className="text-xs font-medium text-emerald-900">
+                        Real TTS Narration Audio ({activeProduction.audio.narration_provider_id}, voice: {activeProduction.audio.narrator_voice}, {activeProduction.audio.narration_duration_seconds}s)
                       </div>
                       <audio controls src={narrationBlobUrl} className="w-full" />
+                      {activeProduction.audio.scene_timings && activeProduction.audio.scene_timings.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 text-[10px] text-emerald-900">
+                          {activeProduction.audio.scene_timings.map((t) => (
+                            <span key={t.scene_number} className="rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 font-mono">
+                              S{t.scene_number}: {t.start_seconds}s–{t.end_seconds}s ({t.duration_seconds}s)
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -1940,6 +1999,18 @@ export function ProductionStudioPanel({
                   </button>
                 </div>
 
+                {providerAvailability?.imageGen && !providerAvailability.imageGen.configured && (
+                  <div className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-950">
+                    <strong>External AI Image Provider Unavailable:</strong> {providerAvailability.imageGen.note}
+                  </div>
+                )}
+
+                {activeProduction.visuals?.provider_error && (
+                  <div className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-950">
+                    <strong>Fallback Notice:</strong> {activeProduction.visuals.provider_error}
+                  </div>
+                )}
+
                 {!activeProduction.visuals ? (
                   <p className="py-6 text-center text-xs text-stone-500">No scene visuals generated yet.</p>
                 ) : (
@@ -2104,7 +2175,32 @@ export function ProductionStudioPanel({
                   </div>
                 </div>
 
+                {(providerAvailability?.tts?.configured === false || providerAvailability?.imageGen?.configured === false) && (
+                  <div className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-950 space-y-0.5">
+                    {providerAvailability?.tts?.configured === false && (
+                      <p>
+                        <strong>Narration Provider Missing:</strong> Configure <code className="font-mono">ELEVENLABS_API_KEY</code> or <code className="font-mono">OPENAI_API_KEY</code> on the server to unlock completed narrated videos.
+                      </p>
+                    )}
+                    {providerAvailability?.imageGen?.configured === false && (
+                      <p>
+                        <strong>AI Image Provider Missing:</strong> Configure <code className="font-mono">IMAGE_GEN_API_KEY</code> on the server for AI-generated scene PNGs (currently using local SVG illustration fallback).
+                      </p>
+                    )}
+                  </div>
+                )}
+
                 <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    aria-label="Output resolution profile"
+                    value={renderProfile}
+                    onChange={(e) => setRenderProfile(e.target.value as 'full_hd' | 'preview')}
+                    disabled={!canWrite}
+                    className="rounded-md border border-stone-300 bg-white px-2.5 py-2 text-xs text-stone-700"
+                  >
+                    <option value="full_hd">Quality: Full HD (1080×1920)</option>
+                    <option value="preview">Quality: Fast Preview (360×640)</option>
+                  </select>
                   <select
                     aria-label="Scene transition style"
                     value={renderTransition}
@@ -2115,6 +2211,15 @@ export function ProductionStudioPanel({
                     <option value="fade">Transition: Fade</option>
                     <option value="cut">Transition: Cut</option>
                   </select>
+                  <label className="inline-flex items-center gap-1.5 rounded-md border border-stone-300 bg-white px-2.5 py-2 text-xs text-stone-700">
+                    <input
+                      type="checkbox"
+                      checked={enableMotion}
+                      onChange={(e) => setEnableMotion(e.target.checked)}
+                      disabled={!canWrite}
+                    />
+                    Ken Burns Motion
+                  </label>
                   <button
                     type="button"
                     disabled={!canWrite || busyAction !== null}
@@ -2197,9 +2302,13 @@ export function ProductionStudioPanel({
                     <div className="mb-2 flex items-center justify-between text-xs">
                       <span className="font-semibold text-stone-900">
                         {activeProduction.render.mp4_artifact_ready
-                          ? activeProduction.render.visual_assembly_mode === 'scene_svg_sequence'
-                            ? `Scene-Based Storyboard Preview MP4 (${activeProduction.render.scene_frames_assembled} SVG scenes)`
-                            : 'Placeholder Card Preview MP4 (single card)'
+                          ? activeProduction.render.render_kind === 'completed_narrated_mp4'
+                            ? `Completed Narrated Story MP4 (${activeProduction.render.scene_frames_assembled} scenes)`
+                            : activeProduction.render.visual_assembly_mode === 'scene_image_sequence'
+                              ? `Scene Image Preview MP4 (${activeProduction.render.scene_frames_assembled} AI PNGs)`
+                              : activeProduction.render.visual_assembly_mode === 'scene_svg_sequence'
+                                ? `Storyboard Preview MP4 (${activeProduction.render.scene_frames_assembled} SVG fallback scenes)`
+                                : 'Placeholder Card Preview MP4 (single card)'
                           : 'Package Only (no MP4 rendered)'}
                       </span>
                       <span className="font-mono text-[11px] text-stone-600">
@@ -2212,23 +2321,34 @@ export function ProductionStudioPanel({
                       <div className="flex h-48 items-center justify-center rounded border border-dashed border-stone-300 px-4 text-center text-xs text-stone-500">
                         {activeProduction.render.encoding_mode === 'local_package_only' && activeProduction.render.rendered_at
                           ? 'FFmpeg is unavailable in this runtime, so no MP4 was generated. Download the SRT, VTT, SVG storyboards, or JSON bundle and use the recipe.'
-                          : 'Click "Render Storyboard MP4 & Run QC" to assemble a playable storyboard preview MP4.'}
+                          : 'Click "Compose Full Video (10-Step)" or "Render MP4 & Run QC" to assemble a playable MP4.'}
                       </div>
                     )}
                     <div className="mt-2 space-y-1 text-[11px] text-amber-900">
                       <p>
                         <strong>Visuals:</strong>{' '}
                         {activeProduction.render.mp4_artifact_ready
-                          ? activeProduction.render.visual_assembly_mode === 'scene_svg_sequence'
-                            ? `${activeProduction.render.scene_frames_assembled} scene SVG storyboard frame(s) assembled in sequence — not AI-generated cinematic video.`
-                            : 'Single fallback placeholder card — not AI-generated cinematic video.'
-                          : 'No MP4 video rendered yet (storyboard preview package only).'}
+                          ? activeProduction.render.visual_assembly_mode === 'scene_image_sequence'
+                            ? `${activeProduction.render.scene_frames_assembled} AI-generated scene PNG frame(s) assembled.`
+                            : activeProduction.render.visual_assembly_mode === 'scene_svg_sequence'
+                              ? `${activeProduction.render.scene_frames_assembled} local SVG fallback illustration(s) assembled — NOT AI-generated imagery.`
+                              : 'Single fallback placeholder card — NOT AI-generated imagery.'
+                          : 'No MP4 video rendered yet.'}
                       </p>
                       <p>
                         <strong>Audio:</strong>{' '}
                         {activeProduction.render.narration_mixed_in
                           ? 'Real TTS voiceover narration mixed with ducked ambient background bed.'
                           : 'Ambient background bed only — no TTS voiceover narration synthesized.'}
+                      </p>
+                      <p>
+                        <strong>Motion &amp; Output:</strong>{' '}
+                        {activeProduction.render.motion_applied ? 'Ken Burns zoom/pan active' : 'Static frames'}
+                        {activeProduction.render.transitions_applied ? ` • ${activeProduction.render.transition_style ?? 'fade'} transitions` : ''}
+                        {activeProduction.render.verified_width && activeProduction.render.verified_height
+                          ? ` • Verified ${activeProduction.render.verified_width}×${activeProduction.render.verified_height}`
+                          : ''}
+                        {activeProduction.render.has_audio_stream ? ' • Audio stream verified' : ''}
                       </p>
                       <p>
                         <strong>Stage State:</strong>{' '}
