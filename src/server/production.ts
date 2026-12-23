@@ -7,6 +7,7 @@ import {
   generateNarrativeScriptWithProvider,
 } from './creativeEngine.js';
 import { logEvent } from './logger.js';
+import { getStorageRepository } from './repository.js';
 import {
   AspectRatio,
   BgmPreset,
@@ -583,7 +584,34 @@ function invalidateProductionApproval(prod: ProductionPackage, reason: string, n
   }
 }
 
+async function persistProduction(prod: ProductionPackage): Promise<ProductionPackage> {
+  const clone = structuredClone(prod);
+  productionsById.set(clone.id, clone);
+  await getStorageRepository().saveProduction(clone);
+  return structuredClone(clone);
+}
+
+export async function hydrateProductionsFromStorage(): Promise<number> {
+  const persisted = await getStorageRepository().listProductions();
+  productionsById.clear();
+  for (const prod of persisted) {
+    productionsById.set(prod.id, structuredClone(prod));
+  }
+  return persisted.length;
+}
+
+export function clearProductionCacheForRestart(): void {
+  productionsById.clear();
+}
+
 export async function listProductions(filters?: { storyId?: string }): Promise<ProductionPackage[]> {
+  if (productionsById.size === 0) {
+    const persisted = await getStorageRepository().listProductions(filters);
+    for (const prod of persisted) {
+      productionsById.set(prod.id, structuredClone(prod));
+    }
+    return persisted;
+  }
   const list = Array.from(productionsById.values());
   const filtered = filters?.storyId ? list.filter((p) => p.story_id === filters.storyId) : list;
   return filtered
@@ -592,7 +620,14 @@ export async function listProductions(filters?: { storyId?: string }): Promise<P
 }
 
 export async function getProduction(productionId: string): Promise<ProductionPackage> {
-  const found = productionsById.get(productionId);
+  let found = productionsById.get(productionId);
+  if (!found) {
+    const persisted = await getStorageRepository().getProduction(productionId);
+    if (persisted) {
+      productionsById.set(persisted.id, structuredClone(persisted));
+      found = persisted;
+    }
+  }
   if (!found) {
     throw new ProductionError('Production package not found.', 404);
   }
@@ -807,7 +842,7 @@ export async function createProductionFromStory(
     updated_at: now,
   };
 
-  productionsById.set(prod.id, structuredClone(prod));
+  const saved = await persistProduction(prod);
   logEvent({
     category: 'script',
     message: `Generated script package for "${story.title}" via ${script.provider_name} (${script.is_ai_generated ? 'AI LLM' : 'local deterministic'}, ${script.scenes.length} scenes).`,
@@ -815,7 +850,7 @@ export async function createProductionFromStory(
     productionId: prod.id,
     actor: options?.actor ?? null,
   });
-  return structuredClone(prod);
+  return saved;
 }
 
 export async function updateProductionScript(
@@ -926,6 +961,7 @@ export async function updateProductionScript(
 
   invalidateProductionApproval(prod, `Script edited to revision v${prod.script.revision}.`, now);
   prod.updated_at = now;
+  const saved = await persistProduction(prod);
 
   logEvent({
     category: 'script',
@@ -934,7 +970,7 @@ export async function updateProductionScript(
     productionId: prod.id,
     actor: actor ?? null,
   });
-  return structuredClone(prod);
+  return saved;
 }
 
 export async function generateAudioProduction(
@@ -1035,6 +1071,7 @@ export async function generateAudioProduction(
   prod.render.background_audio_configured = true;
   invalidateProductionApproval(prod, `Audio production updated to revision v${prod.audio.revision}.`, now);
   prod.updated_at = now;
+  const saved = await persistProduction(prod);
 
   logEvent({
     category: 'audio',
@@ -1046,7 +1083,7 @@ export async function generateAudioProduction(
     actor: options?.actor ?? null,
     level: wavResult.ok ? 'info' : 'warn',
   });
-  return structuredClone(prod);
+  return saved;
 }
 
 /**
@@ -1097,6 +1134,7 @@ export async function synthesizeProductionNarrationForPackage(
     audio.is_simulated_voice = true;
     audio.voice_settings = res.settings;
     current.updated_at = now;
+    await persistProduction(current);
     logEvent({
       level: res.status === 'error' ? 'error' : 'warn',
       category: 'audio',
@@ -1205,6 +1243,7 @@ export async function synthesizeProductionNarrationForPackage(
 
   invalidateProductionApproval(current, `Real TTS narration synthesized (${res.providerName}, ${res.totalDurationSeconds}s).`, now);
   current.updated_at = now;
+  await persistProduction(current);
 
   logEvent({
     category: 'audio',
@@ -1382,6 +1421,7 @@ export async function generateVisualStoryboards(
   }
   invalidateProductionApproval(prod, `Visual scenes regenerated (v${prod.visuals.revision}).`, now);
   prod.updated_at = now;
+  const saved = await persistProduction(prod);
 
   logEvent({
     level: anyFallbackUsed ? 'warn' : 'info',
@@ -1391,7 +1431,7 @@ export async function generateVisualStoryboards(
     productionId: prod.id,
     actor: options?.actor ?? null,
   });
-  return structuredClone(prod);
+  return saved;
 }
 
 export async function assignLibraryAssetToScene(
@@ -1441,6 +1481,7 @@ export async function assignLibraryAssetToScene(
         : 'local_illustration_fallback';
   invalidateProductionApproval(prod, `Scene ${sceneNumber} reassigned to asset ${asset.id}.`, now);
   prod.updated_at = now;
+  await persistProduction(prod);
 
   logEvent({
     category: 'visual',
@@ -1690,6 +1731,7 @@ export async function renderProductionVideo(
 
   invalidateProductionApproval(prod, `Render artifact updated (v${prod.render.revision}).`, now);
   prod.updated_at = now;
+  await persistProduction(prod);
 
   logEvent({
     level: status === 'failed' ? 'error' : 'info',
@@ -1970,6 +2012,7 @@ export async function runProductionQC(
         ? 'storyboard_preview'
         : 'draft_script';
   prod.updated_at = now;
+  const saved = await persistProduction(prod);
 
   logEvent({
     level: blockingFailures.length > 0 ? 'warn' : 'info',
@@ -1979,7 +2022,7 @@ export async function runProductionQC(
     productionId: prod.id,
     actor: actor ?? null,
   });
-  return structuredClone(prod);
+  return saved;
 }
 
 export async function reviewProductionApproval(
@@ -2053,6 +2096,7 @@ export async function reviewProductionApproval(
       ],
     };
     refreshed.updated_at = now;
+    const saved = await persistProduction(refreshed);
     logEvent({
       category: 'approval',
       message: `Production approved (${requestedScope}) for script v${refreshed.script.revision}, render ${refreshed.render.id.slice(0, 10)}.`,
@@ -2060,7 +2104,7 @@ export async function reviewProductionApproval(
       productionId: refreshed.id,
       actor: input.actor,
     });
-    return structuredClone(refreshed);
+    return saved;
   }
 
   const now = new Date().toISOString();
@@ -2089,6 +2133,7 @@ export async function reviewProductionApproval(
     ],
   };
   prod.updated_at = now;
+  const saved = await persistProduction(prod);
 
   logEvent({
     level: nextStatus === 'rejected' ? 'warn' : 'info',
@@ -2098,7 +2143,7 @@ export async function reviewProductionApproval(
     productionId: prod.id,
     actor: input.actor,
   });
-  return structuredClone(prod);
+  return saved;
 }
 
 /**
@@ -2220,7 +2265,12 @@ export async function composeFullProductionVideo(
 }
 
 export async function resetProductionsForTests(): Promise<void> {
+  const existingIds = Array.from(productionsById.keys());
   productionsById.clear();
+  const repo = getStorageRepository();
+  for (const id of existingIds) {
+    await repo.deleteProduction(id).catch(() => undefined);
+  }
   await removeAllMediaForTests();
   await resetVisualAssetLibraryForTests();
 }

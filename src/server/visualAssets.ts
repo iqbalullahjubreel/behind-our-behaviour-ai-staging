@@ -9,6 +9,7 @@ import {
   sanitizeIdSegment,
 } from './media.js';
 import { validateExternalApiBaseUrl } from './providers.js';
+import { getStorageRepository } from './repository.js';
 
 export type VisualAssetSource = 'ai_generated' | 'local_illustration' | 'placeholder_card';
 
@@ -575,6 +576,7 @@ export async function saveVisualAssetToLibrary(input: {
   };
 
   assetsById.set(id, structuredClone(record));
+  await getStorageRepository().saveVisualAsset(record);
   return structuredClone(record);
 }
 
@@ -611,7 +613,25 @@ export async function readVisualAssetBuffer(assetId: string): Promise<{ asset: V
   }
 }
 
-export async function resetVisualAssetLibraryForTests(): Promise<void> {
+export async function hydrateVisualAssetsFromStorage(): Promise<number> {
+  const persisted = await getStorageRepository().listVisualAssets();
   assetsById.clear();
+  for (const asset of persisted) {
+    assetsById.set(asset.id, structuredClone(asset));
+  }
+  return persisted.length;
+}
+
+export function clearVisualAssetCacheForRestart(): void {
+  assetsById.clear();
+}
+
+export async function resetVisualAssetLibraryForTests(): Promise<void> {
+  const existingIds = Array.from(assetsById.keys());
+  assetsById.clear();
+  const repo = getStorageRepository();
+  for (const id of existingIds) {
+    await repo.deleteVisualAsset(id).catch(() => undefined);
+  }
   await fs.rm(LIBRARY_DIR, { recursive: true, force: true }).catch(() => undefined);
 }

@@ -2,6 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { logEvent } from './logger.js';
 import { ProductionActor, ProductionPackage, getProduction } from './production.js';
 import { PublishingPlatform, getPublishingAdapterStatuses } from './providers.js';
+import {
+  PublishHistoryEntry,
+  createHistoryId,
+  getInMemoryStorageRepository,
+  getStorageRepository,
+} from './repository.js';
 
 export type PublishMode = 'manual_upload' | 'auto_api';
 export type PublishStatus =
@@ -273,7 +279,21 @@ export async function createPublishAttempt(input: {
     updated_at: now,
   };
 
+  const repo = getStorageRepository();
   publishRecordsById.set(record.id, structuredClone(record));
+  await repo.savePublishRecord(record);
+  await repo.appendPublishHistory({
+    id: createHistoryId('pubh'),
+    publish_id: record.id,
+    production_id: record.production_id,
+    platform: record.platform,
+    from_status: null,
+    to_status: record.status,
+    attempt_count: record.attempt_count,
+    note: lastError ?? `Created ${mode} publish record.`,
+    actor: { userId: input.actor.userId, role: input.actor.role },
+    created_at: now,
+  });
   logEvent({
     level: lastError ? 'warn' : 'info',
     category: 'publish',
@@ -299,8 +319,11 @@ export async function confirmManualUpload(
       403,
     );
   }
-  const existing = publishRecordsById.get(publishId);
+  const repo = getStorageRepository();
+  const existing =
+    publishRecordsById.get(publishId) ?? (await repo.getPublishRecord(publishId));
   if (!existing) throw new PublishingError('Publish record not found.', 404);
+  const fromStatus = existing.status;
 
   const safeUrl = validateSafeExternalUrl(String(input.publishedUrl ?? ''));
   const now = new Date().toISOString();
@@ -312,6 +335,21 @@ export async function confirmManualUpload(
   existing.confirmed_by = { userId: input.actor.userId, role: input.actor.role };
   existing.confirmed_at = now;
   existing.updated_at = now;
+
+  publishRecordsById.set(existing.id, structuredClone(existing));
+  await repo.savePublishRecord(existing);
+  await repo.appendPublishHistory({
+    id: createHistoryId('pubh'),
+    publish_id: existing.id,
+    production_id: existing.production_id,
+    platform: existing.platform,
+    from_status: fromStatus,
+    to_status: existing.status,
+    attempt_count: existing.attempt_count,
+    note: `Confirmed manual upload: ${safeUrl}`,
+    actor: { userId: input.actor.userId, role: input.actor.role },
+    created_at: now,
+  });
 
   logEvent({
     category: 'publish',
@@ -333,18 +371,22 @@ export async function retryPublishRecord(
       403,
     );
   }
-  const existing = publishRecordsById.get(publishId);
+  const repo = getStorageRepository();
+  const existing =
+    publishRecordsById.get(publishId) ?? (await repo.getPublishRecord(publishId));
   if (!existing) throw new PublishingError('Publish record not found.', 404);
   if (existing.status === 'manually_published') {
     throw new PublishingError('Cannot retry a record that is already manually published.', 400);
   }
+  const fromStatus = existing.status;
 
   const prod = await getProduction(existing.production_id);
   assertProductionPublishReady(prod);
 
   const adapterStatus = getPublishingAdapterStatuses()[existing.platform];
+  const now = new Date().toISOString();
   existing.attempt_count += 1;
-  existing.updated_at = new Date().toISOString();
+  existing.updated_at = now;
   if (existing.mode === 'manual_upload') {
     existing.status = 'ready_for_manual_upload';
     existing.last_error = null;
@@ -355,6 +397,21 @@ export async function retryPublishRecord(
     existing.status = 'manual_required';
     existing.last_error = `Staging keeps automated live publishing disabled; use manual-upload kit.`;
   }
+
+  publishRecordsById.set(existing.id, structuredClone(existing));
+  await repo.savePublishRecord(existing);
+  await repo.appendPublishHistory({
+    id: createHistoryId('pubh'),
+    publish_id: existing.id,
+    production_id: existing.production_id,
+    platform: existing.platform,
+    from_status: fromStatus,
+    to_status: existing.status,
+    attempt_count: existing.attempt_count,
+    note: existing.last_error ?? 'Retried publish attempt.',
+    actor: { userId: input.actor.userId, role: input.actor.role },
+    created_at: now,
+  });
 
   logEvent({
     level: 'info',
@@ -386,6 +443,30 @@ export function getPublishRecord(publishId: string): PublishRecord | null {
   return found ? structuredClone(found) : null;
 }
 
+export async function getPublishHistory(publishId: string): Promise<PublishHistoryEntry[]> {
+  return getStorageRepository().listPublishHistory(publishId);
+}
+
+export async function hydratePublishingFromStorage(): Promise<number> {
+  const persisted = await getStorageRepository().listPublishRecords();
+  publishRecordsById.clear();
+  for (const record of persisted) {
+    publishRecordsById.set(record.id, structuredClone(record));
+  }
+  return persisted.length;
+}
+
+export function clearPublishingCacheForRestart(): void {
+  publishRecordsById.clear();
+}
+
 export function resetPublishingForTests(): void {
   publishRecordsById.clear();
+  const mem = getInMemoryStorageRepository();
+  const snap = mem.exportSnapshot();
+  mem.importSnapshot({
+    ...snap,
+    publishRecords: [],
+    publishHistory: [],
+  });
 }

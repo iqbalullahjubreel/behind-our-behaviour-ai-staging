@@ -5,6 +5,11 @@ import { ProductionActor, runEndToEndProductionPipeline } from './production.js'
 import { getStoryProject } from './stories.js';
 import { buildAnalyticsSummaryReport } from './analytics.js';
 import { enqueueBackgroundJob } from './jobs.js';
+import {
+  getInMemoryStorageRepository,
+  getStorageRepository,
+  trackRepositoryWrite,
+} from './repository.js';
 
 export type WorkflowActionType =
   | 'production_pipeline'
@@ -80,13 +85,21 @@ const runsById = new Map<string, WorkflowRun>();
 const runOrder: string[] = [];
 const activeTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
+function persistSchedule(schedule: WorkflowSchedule): void {
+  trackRepositoryWrite(getStorageRepository().saveSchedule(structuredClone(schedule)));
+}
+
+function persistWorkflowRun(run: WorkflowRun): void {
+  trackRepositoryWrite(getStorageRepository().saveWorkflowRun(structuredClone(run)));
+}
+
 function cleanName(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   return raw.trim().slice(0, 140);
 }
 
 async function executeWorkflowRun(run: WorkflowRun, scheduleOptions?: WorkflowSchedule['options']): Promise<void> {
-  if (run.status === 'completed' || run.status === 'failed') return;
+  if (run.status === 'completed' || run.status === 'failed' || run.status === 'running') return;
 
   run.status = 'running';
   run.started_at = run.started_at ?? new Date().toISOString();
@@ -95,6 +108,7 @@ async function executeWorkflowRun(run: WorkflowRun, scheduleOptions?: WorkflowSc
   run.message = run.retry_count > 0
     ? `Retrying ${run.action} (attempt ${run.retry_count + 1}/${run.max_retries + 1})...`
     : `Running ${run.action}...`;
+  persistWorkflowRun(run);
 
   try {
     if (run.action === 'production_pipeline') {
@@ -140,6 +154,7 @@ async function executeWorkflowRun(run: WorkflowRun, scheduleOptions?: WorkflowSc
     run.message = `Completed ${run.action}.`;
     run.completed_at = new Date().toISOString();
     run.last_error = null;
+    persistWorkflowRun(run);
 
     if (run.schedule_id) {
       const sched = schedulesById.get(run.schedule_id);
@@ -148,10 +163,11 @@ async function executeWorkflowRun(run: WorkflowRun, scheduleOptions?: WorkflowSc
         sched.last_status = 'completed';
         sched.last_error = null;
         sched.run_count += 1;
-        sched.next_run_at = sched.enabled && sched.interval_minutes
-          ? new Date(Date.now() + sched.interval_minutes * 60_000).toISOString()
-          : null;
+        if (sched.enabled && sched.interval_minutes && !sched.next_run_at) {
+          sched.next_run_at = new Date(Date.now() + sched.interval_minutes * 60_000).toISOString();
+        }
         sched.updated_at = run.completed_at;
+        persistSchedule(sched);
       }
     }
 
@@ -178,6 +194,7 @@ async function executeWorkflowRun(run: WorkflowRun, scheduleOptions?: WorkflowSc
       run.status = 'queued';
       run.stage = 'retry_scheduled';
       run.message = `Transient failure: ${msg}. Retry ${run.retry_count}/${run.max_retries} scheduled.`;
+      persistWorkflowRun(run);
       const timer = setTimeout(() => {
         activeTimers.delete(run.id);
         void executeWorkflowRun(run, scheduleOptions);
@@ -190,6 +207,7 @@ async function executeWorkflowRun(run: WorkflowRun, scheduleOptions?: WorkflowSc
     run.stage = 'failed';
     run.message = `Failed: ${msg}`;
     run.completed_at = new Date().toISOString();
+    persistWorkflowRun(run);
 
     if (run.schedule_id) {
       const sched = schedulesById.get(run.schedule_id);
@@ -198,6 +216,7 @@ async function executeWorkflowRun(run: WorkflowRun, scheduleOptions?: WorkflowSc
         sched.last_status = 'failed';
         sched.last_error = msg;
         sched.updated_at = run.completed_at;
+        persistSchedule(sched);
       }
     }
 
@@ -267,6 +286,7 @@ export async function enqueueWorkflowRun(input: {
 
   runsById.set(run.id, run);
   runOrder.unshift(run.id);
+  persistWorkflowRun(run);
   if (runOrder.length > 100) {
     const oldId = runOrder.pop();
     if (oldId) runsById.delete(oldId);
@@ -294,6 +314,7 @@ export async function retryWorkflowRun(runId: string, actor: ProductionActor): P
   existing.retry_count += 1;
   existing.completed_at = null;
   existing.message = `Manual retry queued by ${actor.userId}.`;
+  persistWorkflowRun(existing);
 
   const sched = existing.schedule_id ? schedulesById.get(existing.schedule_id) : undefined;
   const timer = setTimeout(() => {
@@ -378,6 +399,7 @@ export function createWorkflowSchedule(input: {
   };
 
   schedulesById.set(schedule.id, schedule);
+  persistSchedule(schedule);
   logEvent({
     category: 'schedule',
     message: `Created schedule "${name}" (${action}, interval: ${intervalMinutes ?? 'one-off'}m).`,
@@ -410,6 +432,7 @@ export function updateWorkflowSchedule(
         : Math.max(5, Math.min(43_200, Math.round(Number(updates.intervalMinutes))));
   }
   sched.updated_at = new Date().toISOString();
+  persistSchedule(sched);
 
   logEvent({
     category: 'schedule',
@@ -423,6 +446,7 @@ export function deleteWorkflowSchedule(scheduleId: string, actor: ProductionActo
   const existing = schedulesById.get(scheduleId);
   if (!existing) return false;
   schedulesById.delete(scheduleId);
+  trackRepositoryWrite(getStorageRepository().deleteSchedule(scheduleId));
   logEvent({
     category: 'schedule',
     message: `Deleted schedule "${existing.name}".`,
@@ -466,6 +490,161 @@ export function getWorkflowRun(runId: string): WorkflowRun | null {
   return found ? structuredClone(found) : null;
 }
 
+export function clearSchedulerCacheForRestart(): void {
+  for (const timer of activeTimers.values()) {
+    clearTimeout(timer);
+  }
+  activeTimers.clear();
+  schedulesById.clear();
+  runsById.clear();
+  runOrder.length = 0;
+}
+
+export interface SchedulerRecoveryReport {
+  hydratedSchedules: number;
+  hydratedRuns: number;
+  workflowRunsRequeued: number;
+  workflowRunsFailed: number;
+  dueSchedulesTriggered: number;
+  missedSchedulesDetected: number;
+  completedRunsSkipped: number;
+}
+
+/**
+ * Hydrates workflow schedules and run history from storage on startup.
+ * - Never repeats completed or permanently failed runs.
+ * - Re-queues interrupted running runs when retry budget remains.
+ * - Safely detects missed/due enabled schedules and fires exactly ONE catch-up run each
+ *   (advancing next_run_at atomically before enqueueing).
+ */
+export async function hydrateAndRecoverSchedulerFromStorage(options?: {
+  nowMs?: number;
+  autoExecute?: boolean;
+}): Promise<SchedulerRecoveryReport> {
+  const nowMs = options?.nowMs ?? Date.now();
+  const autoExecute = options?.autoExecute !== false;
+  const repo = getStorageRepository();
+
+  clearSchedulerCacheForRestart();
+
+  const [persistedSchedules, persistedRuns] = await Promise.all([
+    repo.listSchedules(),
+    repo.listWorkflowRuns(),
+  ]);
+
+  for (const sched of persistedSchedules) {
+    schedulesById.set(sched.id, structuredClone(sched));
+  }
+
+  let workflowRunsRequeued = 0;
+  let workflowRunsFailed = 0;
+  let completedRunsSkipped = 0;
+
+  for (const run of persistedRuns) {
+    const restored = structuredClone(run);
+    runsById.set(restored.id, restored);
+    runOrder.push(restored.id);
+
+    if (restored.status === 'completed') {
+      completedRunsSkipped += 1;
+      continue;
+    }
+    if (restored.status === 'failed') {
+      continue;
+    }
+
+    if (restored.status === 'running') {
+      if (restored.retry_count < restored.max_retries) {
+        restored.status = 'queued';
+        restored.retry_count += 1;
+        restored.stage = 'recovered_requeued';
+        restored.message = `Recovered after server restart; retry ${restored.retry_count}/${restored.max_retries} queued.`;
+        restored.last_error = 'Interrupted by server restart.';
+        await repo.saveWorkflowRun(structuredClone(restored));
+        workflowRunsRequeued += 1;
+      } else {
+        restored.status = 'failed';
+        restored.stage = 'recovered_failed';
+        restored.completed_at = new Date(nowMs).toISOString();
+        restored.last_error = 'Interrupted by server restart with retry budget exhausted.';
+        restored.message = restored.last_error;
+        await repo.saveWorkflowRun(structuredClone(restored));
+        workflowRunsFailed += 1;
+        continue;
+      }
+    }
+
+    if (restored.status === 'queued' && autoExecute) {
+      const sched = restored.schedule_id ? schedulesById.get(restored.schedule_id) : undefined;
+      const timer = setTimeout(() => {
+        activeTimers.delete(restored.id);
+        void executeWorkflowRun(restored, sched?.options);
+      }, 0);
+      activeTimers.set(restored.id, timer);
+    }
+  }
+
+  // Claim due / missed schedules atomically so downtime produces at most one catch-up run per schedule
+  let dueSchedulesTriggered = 0;
+  let missedSchedulesDetected = 0;
+  const dueSchedules = await repo.claimDueSchedules(nowMs);
+  for (const due of dueSchedules) {
+    const updatedSched = await repo.getSchedule(due.id);
+    if (updatedSched) {
+      schedulesById.set(updatedSched.id, structuredClone(updatedSched));
+    }
+    const dueMs = due.next_run_at ? Date.parse(due.next_run_at) : nowMs;
+    const isMissed = Number.isFinite(dueMs) && nowMs - dueMs > 60_000;
+    if (isMissed) {
+      missedSchedulesDetected += 1;
+    }
+
+    try {
+      await enqueueWorkflowRun({
+        action: due.action,
+        targetId: due.target_id,
+        scheduleId: due.id,
+        maxRetries: due.max_retries,
+        options: due.options,
+        actor: due.created_by,
+      });
+      dueSchedulesTriggered += 1;
+      logEvent({
+        category: 'schedule',
+        message: isMissed
+          ? `Recovered missed schedule "${due.name}" with a single catch-up run.`
+          : `Triggered due schedule "${due.name}" after startup recovery.`,
+        actor: due.created_by,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (updatedSched) {
+        updatedSched.last_status = 'failed';
+        updatedSched.last_error = `Recovery trigger failed: ${msg}`;
+        updatedSched.updated_at = new Date(nowMs).toISOString();
+        schedulesById.set(updatedSched.id, structuredClone(updatedSched));
+        await repo.saveSchedule(structuredClone(updatedSched));
+      }
+      logEvent({
+        level: 'warn',
+        category: 'schedule',
+        message: `Failed to trigger due schedule "${due.name}" during recovery: ${msg}`,
+        actor: due.created_by,
+      });
+    }
+  }
+
+  return {
+    hydratedSchedules: persistedSchedules.length,
+    hydratedRuns: persistedRuns.length,
+    workflowRunsRequeued,
+    workflowRunsFailed,
+    dueSchedulesTriggered,
+    missedSchedulesDetected,
+    completedRunsSkipped,
+  };
+}
+
 // Lightweight background tick for due schedules (.unref() so shutdown/tests never hang)
 const scheduleTick = setInterval(() => {
   const nowMs = Date.now();
@@ -480,6 +659,8 @@ const scheduleTick = setInterval(() => {
     if (!sched.interval_minutes) {
       sched.enabled = false;
     }
+    sched.updated_at = new Date(nowMs).toISOString();
+    persistSchedule(sched);
     void enqueueWorkflowRun({
       action: sched.action,
       targetId: sched.target_id,
@@ -493,11 +674,12 @@ const scheduleTick = setInterval(() => {
 scheduleTick.unref();
 
 export function resetSchedulerForTests(): void {
-  for (const timer of activeTimers.values()) {
-    clearTimeout(timer);
-  }
-  activeTimers.clear();
-  schedulesById.clear();
-  runsById.clear();
-  runOrder.length = 0;
+  clearSchedulerCacheForRestart();
+  const mem = getInMemoryStorageRepository();
+  const snap = mem.exportSnapshot();
+  mem.importSnapshot({
+    ...snap,
+    schedules: [],
+    workflowRuns: [],
+  });
 }

@@ -102,9 +102,12 @@ import {
   PublishingError,
   confirmManualUpload,
   createPublishAttempt,
+  getPublishHistory,
   listPublishRecords,
   retryPublishRecord,
 } from './src/server/publishing.js';
+import { getPersistenceLabel, getStorageStatus } from './src/server/repository.js';
+import { recoverAutomationOnStartup } from './src/server/recovery.js';
 import {
   AnalyticsError,
   addAudienceComment,
@@ -242,6 +245,25 @@ export function createApp(options?: {
       supabaseConfigured: isSupabaseConfigured(),
     });
   });
+
+  app.get('/api/storage/status', requireAuth, (_req, res) => {
+    return res.json(getStorageStatus());
+  });
+
+  app.post(
+    '/api/storage/recover',
+    requireAuth,
+    requirePermission('schedules:manage'),
+    async (_req, res) => {
+      try {
+        const summary = await recoverAutomationOnStartup({ autoExecute: true });
+        return res.json({ ok: true, summary, status: getStorageStatus() });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : 'Recovery failed';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
 
   app.get('/api/state', requireAuth, requirePermission('research:read'), async (req, res) => {
     try {
@@ -516,13 +538,32 @@ export function createApp(options?: {
       const dossiers = await store.listDossiers(contentId);
       return res.json({
         dossiers,
-        persistence: 'in-memory',
+        persistence: getPersistenceLabel(),
       });
     } catch (error) {
       const msg = error instanceof Error ? error.message : 'Failed to list dossiers';
       return res.status(500).json({ error: msg });
     }
   });
+
+  app.get(
+    '/api/dossiers/:dossierId/history',
+    requireAuth,
+    requirePermission('research:read'),
+    async (req, res) => {
+      try {
+        const dossier = await store.getDossier(req.params.dossierId);
+        if (!dossier) {
+          return res.status(404).json({ error: 'Research dossier not found.' });
+        }
+        const history = await store.listDossierReviewHistory(req.params.dossierId);
+        return res.json({ dossierId: req.params.dossierId, history, persistence: getPersistenceLabel() });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : 'Failed to load dossier history';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
 
   app.get(
     '/api/dossiers/:dossierId',
@@ -619,7 +660,7 @@ export function createApp(options?: {
       return res.json({
         stories,
         suggestedGenres: SUGGESTED_STORY_GENRES,
-        persistence: 'in-memory',
+        persistence: getPersistenceLabel(),
       });
     } catch (error) {
       const msg = error instanceof Error ? error.message : 'Failed to list stories';
@@ -637,7 +678,7 @@ export function createApp(options?: {
         return res.json({
           ...story,
           continuity_report: buildContinuityReport(story),
-          persistence: 'in-memory',
+          persistence: getPersistenceLabel(),
         });
       } catch (error) {
         if (error instanceof StoryError) {
@@ -674,7 +715,7 @@ export function createApp(options?: {
       return res.status(201).json({
         ...created,
         continuity_report: buildContinuityReport(created),
-        persistence: 'in-memory',
+        persistence: getPersistenceLabel(),
       });
     } catch (error) {
       if (error instanceof StoryError) {
@@ -716,7 +757,7 @@ export function createApp(options?: {
         return res.json({
           ...updated,
           continuity_report: buildContinuityReport(updated),
-          persistence: 'in-memory',
+          persistence: getPersistenceLabel(),
         });
       } catch (error) {
         if (error instanceof StoryError) {
@@ -747,7 +788,7 @@ export function createApp(options?: {
         return res.json({
           ...updated,
           continuity_report: buildContinuityReport(updated),
-          persistence: 'in-memory',
+          persistence: getPersistenceLabel(),
         });
       } catch (error) {
         if (error instanceof StoryError) {
@@ -770,7 +811,7 @@ export function createApp(options?: {
         return res.json({
           ...updated,
           continuity_report: buildContinuityReport(updated),
-          persistence: 'in-memory',
+          persistence: getPersistenceLabel(),
         });
       } catch (error) {
         if (error instanceof StoryError) {
@@ -793,7 +834,7 @@ export function createApp(options?: {
         return res.status(201).json({
           character,
           story: { ...story, continuity_report: buildContinuityReport(story) },
-          persistence: 'in-memory',
+          persistence: getPersistenceLabel(),
         });
       } catch (error) {
         if (error instanceof StoryError) {
@@ -820,7 +861,7 @@ export function createApp(options?: {
         return res.json({
           character,
           story: { ...story, continuity_report: buildContinuityReport(story) },
-          persistence: 'in-memory',
+          persistence: getPersistenceLabel(),
         });
       } catch (error) {
         if (error instanceof StoryError) {
@@ -843,7 +884,7 @@ export function createApp(options?: {
         return res.status(201).json({
           episode,
           story: { ...story, continuity_report: buildContinuityReport(story) },
-          persistence: 'in-memory',
+          persistence: getPersistenceLabel(),
         });
       } catch (error) {
         if (error instanceof StoryError) {
@@ -870,7 +911,7 @@ export function createApp(options?: {
         return res.json({
           episode,
           story: { ...story, continuity_report: buildContinuityReport(story) },
-          persistence: 'in-memory',
+          persistence: getPersistenceLabel(),
         });
       } catch (error) {
         if (error instanceof StoryError) {
@@ -893,7 +934,7 @@ export function createApp(options?: {
         return res.json({
           ...updated,
           continuity_report: buildContinuityReport(updated),
-          persistence: 'in-memory',
+          persistence: getPersistenceLabel(),
         });
       } catch (error) {
         if (error instanceof StoryError) {
@@ -921,7 +962,7 @@ export function createApp(options?: {
         return res.status(201).json({
           claim,
           story: { ...story, continuity_report: buildContinuityReport(story) },
-          persistence: 'in-memory',
+          persistence: getPersistenceLabel(),
         });
       } catch (error) {
         if (error instanceof StoryError) {
@@ -1066,7 +1107,7 @@ export function createApp(options?: {
         ? (rawSource as VisualAssetSource)
         : undefined,
     });
-    return res.json({ assets, persistence: 'in-memory' });
+    return res.json({ assets, persistence: getPersistenceLabel() });
   });
 
   app.get(
@@ -1151,7 +1192,7 @@ export function createApp(options?: {
       const productions = await listProductions({ storyId });
       return res.json({
         productions,
-        persistence: 'in-memory',
+        persistence: getPersistenceLabel(),
       });
     } catch (error) {
       const msg = error instanceof Error ? error.message : 'Failed to list productions';
@@ -1732,8 +1773,28 @@ export function createApp(options?: {
     return res.json({
       records: listPublishRecords({ productionId, platform }),
       adapters: getPublishingAdapterStatuses(),
+      persistence: getPersistenceLabel(),
     });
   });
+
+  app.get(
+    '/api/publishing/:publishId/history',
+    requireAuth,
+    requirePermission('production:read'),
+    async (req, res) => {
+      try {
+        const history = await getPublishHistory(req.params.publishId);
+        return res.json({
+          publishId: req.params.publishId,
+          history,
+          persistence: getPersistenceLabel(),
+        });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : 'Failed to load publishing history';
+        return res.status(500).json({ error: msg });
+      }
+    },
+  );
 
   app.post('/api/publishing', requireAuth, requirePermission('publishing:publish'), async (req, res) => {
     try {
@@ -2081,6 +2142,7 @@ export function createApp(options?: {
 
 export async function startServer() {
   const config = assertSafeEnvironmentConfig();
+  await recoverAutomationOnStartup({ autoExecute: true });
   const app = createApp({ config, registerFallbacks: true });
   const httpServer = http.createServer(app);
 

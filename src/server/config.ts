@@ -146,6 +146,66 @@ function assertStagingSupabaseSafe(
   }
 }
 
+function assertStagingDatabaseUrlsSafe(env: NodeJS.ProcessEnv): void {
+  const candidates = [
+    'DATABASE_URL',
+    'DIRECT_URL',
+    'POSTGRES_URL',
+    'STAGING_DATABASE_URL',
+  ] as const;
+
+  const blockedHosts = new Set<string>();
+  const blockedRefs = new Set<string>();
+  if (env.PRODUCTION_DATABASE_URL?.trim()) {
+    try {
+      const parsed = new URL(env.PRODUCTION_DATABASE_URL.trim());
+      if (parsed.hostname) blockedHosts.add(parsed.hostname.toLowerCase());
+    } catch {
+      // Ignore malformed reference URL; still enforce host label check
+    }
+  }
+  if (env.PRODUCTION_SUPABASE_URL?.trim()) {
+    try {
+      const parsed = parseSupabaseUrl(env.PRODUCTION_SUPABASE_URL.trim());
+      blockedHosts.add(parsed.hostname);
+      if (parsed.projectRef) blockedRefs.add(parsed.projectRef);
+    } catch {
+      // handled in assertStagingSupabaseSafe when Supabase is configured
+    }
+  }
+  if (env.PRODUCTION_SUPABASE_HOST?.trim()) {
+    blockedHosts.add(env.PRODUCTION_SUPABASE_HOST.trim().toLowerCase());
+  }
+  if (env.PRODUCTION_SUPABASE_PROJECT_REF?.trim()) {
+    blockedRefs.add(env.PRODUCTION_SUPABASE_PROJECT_REF.trim().toLowerCase());
+  }
+
+  for (const key of candidates) {
+    const raw = env[key]?.trim();
+    if (!raw) continue;
+    let parsed: URL;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      throw new Error(`Staging safety guard rejected invalid ${key} format while APP_ENV=staging.`);
+    }
+    const hostname = parsed.hostname.toLowerCase();
+    const projectRef = REMOTE_SUPABASE_HOST_PATTERN.test(hostname)
+      ? hostname.split('.')[0] || ''
+      : '';
+    if (blockedHosts.has(hostname) || (projectRef && blockedRefs.has(projectRef))) {
+      throw new Error(
+        `Staging safety guard rejected production database target "${hostname}" in ${key} while APP_ENV=staging.`,
+      );
+    }
+    if (PRODUCTION_HOST_LABEL_PATTERN.test(hostname)) {
+      throw new Error(
+        `Staging safety guard rejected production-labeled database hostname "${hostname}" in ${key} while APP_ENV=staging.`,
+      );
+    }
+  }
+}
+
 export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   const appEnv = parseAppEnv(env.APP_ENV);
   const nodeEnv = env.NODE_ENV?.trim() || 'development';
@@ -157,6 +217,7 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerCo
 
   if (appEnv === 'staging') {
     assertStagingSupabaseSafe(env, supabaseUrl, supabaseSecretKey);
+    assertStagingDatabaseUrlsSafe(env);
   }
 
   const parsedServerPort = env.SERVER_PORT ? Number(env.SERVER_PORT) : 3000;

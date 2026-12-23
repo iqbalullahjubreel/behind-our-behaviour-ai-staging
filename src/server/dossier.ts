@@ -252,6 +252,15 @@ export interface ResearchDossier {
   unsupported_claims: UnsupportedClaimFlag[];
   claim_validation_results: ClaimValidationResult[];
   traceability: DossierTraceabilitySummary;
+  review_history?: Array<{
+    id: string;
+    dossier_id: string;
+    from_status: DossierReviewStatus | null;
+    to_status: DossierReviewStatus;
+    review_notes: string | null;
+    actor: DossierActor;
+    created_at: string;
+  }>;
 }
 
 export class DossierError extends Error {
@@ -1256,13 +1265,17 @@ export async function reviewResearchDossier(
       ? input.reviewNotes.trim().slice(0, 2000)
       : existing.review_notes;
 
-  const updated = await store.updateDossierReview(dossierId, {
-    review_status: nextStatus,
-    review_notes: reviewNotes,
-    reviewed_by: nextStatus === 'reviewed' ? { userId: input.actor.userId, role: input.actor.role } : null,
-    reviewed_at: nextStatus === 'reviewed' ? new Date().toISOString() : null,
-    updated_at: new Date().toISOString(),
-  });
+  const updated = await store.updateDossierReview(
+    dossierId,
+    {
+      review_status: nextStatus,
+      review_notes: reviewNotes,
+      reviewed_by: nextStatus === 'reviewed' ? { userId: input.actor.userId, role: input.actor.role } : null,
+      reviewed_at: nextStatus === 'reviewed' ? new Date().toISOString() : null,
+      updated_at: new Date().toISOString(),
+    },
+    input.actor,
+  );
 
   if (!updated) {
     throw new DossierError('Research dossier not found.', 404);

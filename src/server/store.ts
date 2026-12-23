@@ -1,5 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { getServerConfig } from './config.js';
+import {
+  DossierReviewHistoryEntry,
+  createHistoryId,
+  getInMemoryStorageRepository,
+  getStorageRepository,
+} from './repository.js';
 import { normalizeDoi, normalizeTitle } from './textUtils.js';
 import type { DossierActor, DossierReviewStatus, ResearchDossier } from './dossier.js';
 import type { StoryProject } from './stories.js';
@@ -178,13 +184,11 @@ function createInitialMockEvaluations(papers: ResearchPaper[]): Map<string, Rese
   );
 }
 
-// In-memory store used when Supabase env vars are not provided
+// In-memory research store used when Supabase env vars are not provided
 const mockQueue: ContentQueueItem[] = createInitialMockQueue();
 const mockSources: ResearchSource[] = [];
 const mockPapers: ResearchPaper[] = createInitialMockPapers();
 const mockEvaluations = createInitialMockEvaluations(mockPapers);
-const mockDossiers = new Map<string, ResearchDossier>();
-const mockStories = new Map<string, StoryProject>();
 
 export function resetMockStoreForTests(): void {
   mockQueue.splice(0, mockQueue.length, ...createInitialMockQueue());
@@ -194,8 +198,15 @@ export function resetMockStoreForTests(): void {
   for (const [key, val] of createInitialMockEvaluations(mockPapers)) {
     mockEvaluations.set(key, val);
   }
-  mockDossiers.clear();
-  mockStories.clear();
+  // Clear only dossiers and stories in the in-memory repository so domain-specific tests stay isolated
+  const mem = getInMemoryStorageRepository();
+  const snap = mem.exportSnapshot();
+  mem.importSnapshot({
+    ...snap,
+    dossiers: [],
+    dossierReviews: [],
+    stories: [],
+  });
 }
 
 export const store = {
@@ -428,21 +439,28 @@ export const store = {
   },
 
   async listDossiers(contentId?: string): Promise<ResearchDossier[]> {
-    const items = Array.from(mockDossiers.values());
-    const filtered = contentId ? items.filter((d) => d.content_id === contentId) : items;
-    return filtered
-      .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
-      .map((d) => structuredClone(d));
+    return getStorageRepository().listDossiers(contentId);
   },
 
   async getDossier(dossierId: string): Promise<ResearchDossier | null> {
-    const found = mockDossiers.get(dossierId);
-    return found ? structuredClone(found) : null;
+    return getStorageRepository().getDossier(dossierId);
   },
 
   async saveDossier(dossier: ResearchDossier): Promise<ResearchDossier> {
-    mockDossiers.set(dossier.id, structuredClone(dossier));
-    return structuredClone(dossier);
+    const repo = getStorageRepository();
+    const saved = await repo.saveDossier(dossier);
+    if (dossier.created_by) {
+      await repo.appendDossierReview({
+        id: createHistoryId('drev'),
+        dossier_id: dossier.id,
+        from_status: null,
+        to_status: dossier.review_status,
+        review_notes: dossier.review_notes,
+        actor: dossier.created_by,
+        created_at: dossier.created_at,
+      });
+    }
+    return saved;
   },
 
   async updateDossierReview(
@@ -454,34 +472,47 @@ export const store = {
       reviewed_at: string | null;
       updated_at: string;
     },
+    actor?: DossierActor,
   ): Promise<ResearchDossier | null> {
-    const existing = mockDossiers.get(dossierId);
+    const repo = getStorageRepository();
+    const existing = await repo.getDossier(dossierId);
     if (!existing) return null;
+    const historyEntry: DossierReviewHistoryEntry = {
+      id: createHistoryId('drev'),
+      dossier_id: dossierId,
+      from_status: existing.review_status,
+      to_status: updates.review_status,
+      review_notes: updates.review_notes,
+      actor: actor ?? updates.reviewed_by ?? { userId: 'system', role: 'SYSTEM' },
+      created_at: updates.updated_at,
+    };
+    await repo.appendDossierReview(historyEntry);
+    const updatedHistory = await repo.listDossierReviewHistory(dossierId);
     const updated: ResearchDossier = {
       ...existing,
       ...updates,
+      review_history: updatedHistory,
     };
-    mockDossiers.set(dossierId, structuredClone(updated));
-    return structuredClone(updated);
+    return repo.saveDossier(updated);
+  },
+
+  async listDossierReviewHistory(dossierId: string): Promise<DossierReviewHistoryEntry[]> {
+    return getStorageRepository().listDossierReviewHistory(dossierId);
   },
 
   async listStories(): Promise<StoryProject[]> {
-    return Array.from(mockStories.values())
-      .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))
-      .map((s) => structuredClone(s));
+    return getStorageRepository().listStories();
   },
 
   async getStory(storyId: string): Promise<StoryProject | null> {
-    const found = mockStories.get(storyId);
-    return found ? structuredClone(found) : null;
+    return getStorageRepository().getStory(storyId);
   },
 
   async saveStory(story: StoryProject): Promise<StoryProject> {
-    mockStories.set(story.id, structuredClone(story));
-    return structuredClone(story);
+    return getStorageRepository().saveStory(story);
   },
 
   async deleteStory(storyId: string): Promise<boolean> {
-    return mockStories.delete(storyId);
+    return getStorageRepository().deleteStory(storyId);
   },
 };

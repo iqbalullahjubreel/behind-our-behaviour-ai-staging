@@ -9,6 +9,12 @@ import {
   runEvaluateResearch,
 } from './evaluateResearch.js';
 import { RecoverAbstractsResult, runRecoverAbstracts } from './recoverAbstracts.js';
+import {
+  getInMemoryStorageRepository,
+  getPersistenceLabel,
+  getStorageRepository,
+  trackRepositoryWrite,
+} from './repository.js';
 import { DEFAULT_CONTENT_ID } from './store.js';
 import { TopicEvaluationProfile, TopicProfileError, resolveTopicProfile } from './topicProfiles.js';
 
@@ -78,7 +84,7 @@ export interface ListJobsResult {
   total: number;
   limit: number;
   offset: number;
-  persistence: 'in-memory';
+  persistence: 'in-memory' | 'supabase-postgres';
 }
 
 export interface JobPolicyConfig {
@@ -158,11 +164,12 @@ interface LockEntry {
   key: string;
   ownerJobId: string;
   acquiredAt: string;
+  leaseExpiresAt: string | null;
 }
 
 /**
- * In-memory job store, active-key index, and concurrency locks (Stage 1D Parts 1 & 2).
- * Process restarts erase all in-memory jobs and locks; this does NOT provide crash durability.
+ * In-process cache synchronized write-through with the configured StorageRepository
+ * (non-durable in-memory by default in staging; durable Supabase/Postgres when configured).
  */
 const jobsById = new Map<string, BackgroundJob>();
 const jobOrder: string[] = [];
@@ -171,6 +178,25 @@ const activeLocks = new Map<string, LockEntry>();
 const retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const executionTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const recoveringJobIds = new Set<string>();
+const paramsByJobId = new Map<string, NormalizedJobParams>();
+
+function persistJob(job: BackgroundJob): void {
+  trackRepositoryWrite(getStorageRepository().saveJob(cloneJob(job)));
+}
+
+function buildParamsFromPersistedJob(job: BackgroundJob): NormalizedJobParams {
+  const profile = resolveTopicProfile(job.profileId);
+  return {
+    operation: job.operation,
+    contentId: job.contentId,
+    profile,
+    hasExplicitProfile: job.profileId !== 'procrastination',
+    rawProfileId: job.profileId,
+    evaluatorVersion: job.evaluatorVersion,
+    reevaluateAll: false,
+    maxRetries: job.maxRetries,
+  };
+}
 
 export function configureJobSystem(overrides: Partial<JobPolicyConfig>): JobPolicyConfig {
   activePolicy = {
@@ -208,7 +234,20 @@ function buildLockKeys(contentId: string, operation: JobOperation): string[] {
 export function acquireJobLocks(
   jobId: string,
   lockKeys: string[],
+  leaseExpiresAt: string | null = null,
 ): { ok: true } | { ok: false; lockKey: string; ownerJobId: string } {
+  const nowMs = Date.now();
+  // Expire any stale locks before checking ownership
+  for (const [key, entry] of activeLocks.entries()) {
+    if (entry.leaseExpiresAt) {
+      const exp = Date.parse(entry.leaseExpiresAt);
+      if (Number.isFinite(exp) && exp <= nowMs) {
+        activeLocks.delete(key);
+        trackRepositoryWrite(getStorageRepository().releaseLock(key, entry.ownerJobId));
+      }
+    }
+  }
+
   for (const key of lockKeys) {
     const existing = activeLocks.get(key);
     if (existing && existing.ownerJobId !== jobId) {
@@ -216,15 +255,27 @@ export function acquireJobLocks(
     }
   }
 
-  const now = new Date().toISOString();
+  const now = new Date(nowMs).toISOString();
+  const acquired: string[] = [];
   for (const key of lockKeys) {
-    if (!activeLocks.has(key)) {
+    const existing = activeLocks.get(key);
+    if (!existing) {
       activeLocks.set(key, {
         key,
         ownerJobId: jobId,
         acquiredAt: now,
+        leaseExpiresAt,
       });
+      acquired.push(key);
+    } else if (existing.ownerJobId === jobId && leaseExpiresAt !== null) {
+      existing.leaseExpiresAt = leaseExpiresAt;
+      acquired.push(key);
     }
+  }
+  if (acquired.length > 0) {
+    trackRepositoryWrite(
+      getStorageRepository().acquireLocks(jobId, acquired, leaseExpiresAt, nowMs),
+    );
   }
   return { ok: true };
 }
@@ -235,6 +286,7 @@ export function releaseJobLock(key: string, ownerJobId: string): boolean {
     return false;
   }
   activeLocks.delete(key);
+  trackRepositoryWrite(getStorageRepository().releaseLock(key, ownerJobId));
   return true;
 }
 
@@ -245,14 +297,16 @@ export function releaseLocksForJob(job: BackgroundJob): number {
       released += 1;
     }
   }
+  trackRepositoryWrite(getStorageRepository().releaseLocksForJob(job.id));
   if (activeJobByKey.get(job.jobKey) === job.id) {
     activeJobByKey.delete(job.jobKey);
   }
   job.lockStatus = 'released';
+  persistJob(job);
   return released;
 }
 
-export function getActiveLockSnapshot(): Array<{ key: string; ownerJobId: string; acquiredAt: string }> {
+export function getActiveLockSnapshot(): Array<{ key: string; ownerJobId: string; acquiredAt: string; leaseExpiresAt: string | null }> {
   return Array.from(activeLocks.values()).map((entry) => ({ ...entry }));
 }
 
@@ -546,8 +600,16 @@ function updateProgress(job: BackgroundJob, stage: string, percent: number, mess
     updatedAt: new Date().toISOString(),
   };
   if (job.status === 'running' && !job.recoveredAt) {
-    job.leaseExpiresAt = new Date(Date.now() + activePolicy.leaseTimeoutMs).toISOString();
+    const nextLease = new Date(Date.now() + activePolicy.leaseTimeoutMs).toISOString();
+    job.leaseExpiresAt = nextLease;
+    for (const key of job.lockKeys) {
+      const lock = activeLocks.get(key);
+      if (lock && lock.ownerJobId === job.id) {
+        lock.leaseExpiresAt = nextLease;
+      }
+    }
   }
+  persistJob(job);
 }
 
 export function recoverStaleJobs(nowMs = Date.now()): BackgroundJob[] {
@@ -597,7 +659,7 @@ export function recoverStaleJobs(nowMs = Date.now()): BackgroundJob[] {
         updatedAt: nowIso,
       };
 
-      // Release only locks owned by this abandoned job
+      // Release only locks owned by this abandoned job (also persists updated job)
       releaseLocksForJob(job);
       recovered.push(cloneJob(job));
     } finally {
@@ -609,12 +671,15 @@ export function recoverStaleJobs(nowMs = Date.now()): BackgroundJob[] {
 }
 
 async function executeJob(job: BackgroundJob, params: NormalizedJobParams): Promise<void> {
-  if (job.recoveredAt || job.status === 'failed' || job.status === 'completed') {
+  if (job.recoveredAt || job.status === 'failed' || job.status === 'completed' || job.status === 'running') {
     return;
   }
 
+  const nowMs = Date.now();
+  const leaseExpiresAt = new Date(nowMs + activePolicy.leaseTimeoutMs).toISOString();
+
   // Ensure lock ownership still belongs to this job before starting attempt
-  const lockCheck = acquireJobLocks(job.id, job.lockKeys);
+  const lockCheck = acquireJobLocks(job.id, job.lockKeys, leaseExpiresAt);
   if (!lockCheck.ok) {
     const msg = `Cannot start job ${job.id}: lock "${lockCheck.lockKey}" held by ${lockCheck.ownerJobId}.`;
     job.status = 'failed';
@@ -627,16 +692,16 @@ async function executeJob(job: BackgroundJob, params: NormalizedJobParams): Prom
     if (activeJobByKey.get(job.jobKey) === job.id) {
       activeJobByKey.delete(job.jobKey);
     }
+    persistJob(job);
     return;
   }
 
-  const nowMs = Date.now();
   job.status = 'running';
   if (!job.startedAt) {
     job.startedAt = new Date(nowMs).toISOString();
   }
   job.nextRetryAt = null;
-  job.leaseExpiresAt = new Date(nowMs + activePolicy.leaseTimeoutMs).toISOString();
+  job.leaseExpiresAt = leaseExpiresAt;
   updateProgress(
     job,
     params.operation,
@@ -820,8 +885,10 @@ export function enqueueBackgroundJob(
   };
 
   jobsById.set(job.id, job);
+  paramsByJobId.set(job.id, params);
   activeJobByKey.set(jobKey, job.id);
   jobOrder.unshift(job.id);
+  persistJob(job);
 
   if (jobOrder.length > MAX_JOBS_RETAINED) {
     const removedId = jobOrder.pop();
@@ -829,6 +896,7 @@ export function enqueueBackgroundJob(
       const removed = jobsById.get(removedId);
       if (removed && removed.status !== 'queued' && removed.status !== 'running') {
         jobsById.delete(removedId);
+        paramsByJobId.delete(removedId);
       }
     }
   }
@@ -878,7 +946,7 @@ export function listBackgroundJobs(options?: ListJobsOptions): ListJobsResult {
     total: filteredIds.length,
     limit,
     offset,
-    persistence: 'in-memory',
+    persistence: getPersistenceLabel(),
   };
 }
 
@@ -950,16 +1018,30 @@ export function createStaleJobForTests(overrides?: {
   jobsById.set(job.id, job);
   activeJobByKey.set(jobKey, job.id);
   jobOrder.unshift(job.id);
+  persistJob(job);
   return cloneJob(job);
 }
 
-// Background stale-job sweep every 30s; .unref() ensures it never blocks process shutdown
-const staleSweepTimer = setInterval(() => {
-  recoverStaleJobs();
-}, 30_000);
-staleSweepTimer.unref();
+export async function claimJobForExecutionAtomic(
+  jobId: string,
+  nowMs = Date.now(),
+): Promise<boolean> {
+  const leaseExpiresAt = new Date(nowMs + activePolicy.leaseTimeoutMs).toISOString();
+  const claimed = await getStorageRepository().claimJobForExecution(jobId, leaseExpiresAt, nowMs);
+  if (claimed) {
+    const cached = jobsById.get(jobId);
+    if (cached) {
+      cached.status = 'running';
+      cached.leaseExpiresAt = leaseExpiresAt;
+      cached.nextRetryAt = null;
+      if (!cached.startedAt) cached.startedAt = new Date(nowMs).toISOString();
+      cached.lockStatus = 'held';
+    }
+  }
+  return claimed;
+}
 
-export function resetJobsForTests(): void {
+export function clearJobsCacheForRestart(): void {
   for (const timer of retryTimers.values()) {
     clearTimeout(timer);
   }
@@ -972,6 +1054,171 @@ export function resetJobsForTests(): void {
   activeLocks.clear();
   activeJobByKey.clear();
   jobsById.clear();
+  paramsByJobId.clear();
   jobOrder.splice(0, jobOrder.length);
+}
+
+export interface JobRecoveryReport {
+  hydratedJobs: number;
+  hydratedLocks: number;
+  expiredLocksReleased: number;
+  staleJobsRecovered: number;
+  jobsRequeued: number;
+  jobsFailedAfterExhaustion: number;
+  queuedJobsScheduled: number;
+  completedWorkSkipped: number;
+}
+
+/**
+ * Hydrates jobs and locks from durable storage on server startup and safely recovers
+ * interrupted work without repeating completed jobs or bypassing retry limits.
+ */
+export async function hydrateAndRecoverJobsFromStorage(options?: {
+  nowMs?: number;
+  autoExecute?: boolean;
+}): Promise<JobRecoveryReport> {
+  const nowMs = options?.nowMs ?? Date.now();
+  const autoExecute = options?.autoExecute !== false;
+  const repo = getStorageRepository();
+
+  clearJobsCacheForRestart();
+
+  const expiredLocks = await repo.releaseExpiredLocks(nowMs);
+  const [persistedJobs, persistedLocks] = await Promise.all([
+    repo.listJobs(),
+    repo.listJobLocks(),
+  ]);
+
+  let staleJobsRecovered = 0;
+  let jobsRequeued = 0;
+  let jobsFailedAfterExhaustion = 0;
+  let queuedJobsScheduled = 0;
+  let completedWorkSkipped = 0;
+
+  // Restore non-expired locks first so live ownership is preserved
+  for (const lock of persistedLocks) {
+    activeLocks.set(lock.key, { ...lock });
+  }
+
+  for (const job of persistedJobs) {
+    const restored = cloneJob(job);
+    jobsById.set(restored.id, restored);
+    jobOrder.push(restored.id);
+
+    if (restored.status === 'completed') {
+      completedWorkSkipped += 1;
+      continue;
+    }
+
+    if (restored.status === 'failed') {
+      continue;
+    }
+
+    if (restored.status === 'running') {
+      const leaseExpired =
+        !restored.leaseExpiresAt ||
+        !Number.isFinite(Date.parse(restored.leaseExpiresAt)) ||
+        Date.parse(restored.leaseExpiresAt) <= nowMs;
+
+      // On process restart, any running job owned by a previous process with an expired lease
+      // (or forced restart recovery) is safely recovered instead of left permanently wedged.
+      if (leaseExpired) {
+        staleJobsRecovered += 1;
+        await repo.releaseLocksForJob(restored.id);
+        for (const key of restored.lockKeys) {
+          releaseJobLock(key, restored.id);
+        }
+
+        if (restored.retryCount < restored.maxRetries) {
+          const nextRetryCount = restored.retryCount + 1;
+          const nowIso = new Date(nowMs).toISOString();
+          restored.status = 'queued';
+          restored.retryCount = nextRetryCount;
+          restored.recoveredAt = null;
+          restored.leaseExpiresAt = null;
+          restored.nextRetryAt = nowIso;
+          restored.lockStatus = 'released';
+          restored.lastError = 'Recovered after server restart / expired execution lease.';
+          restored.progress = {
+            stage: 'recovered_requeued',
+            percent: 0,
+            message: `Recovered after restart; retry ${nextRetryCount}/${restored.maxRetries} queued.`,
+            updatedAt: nowIso,
+          };
+          await repo.saveJob(cloneJob(restored));
+          activeJobByKey.set(restored.jobKey, restored.id);
+          jobsRequeued += 1;
+        } else {
+          const nowIso = new Date(nowMs).toISOString();
+          const msg = 'Job abandoned after restart/expired lease with retry budget exhausted.';
+          restored.status = 'failed';
+          restored.recoveredAt = nowIso;
+          restored.completedAt = nowIso;
+          restored.leaseExpiresAt = null;
+          restored.nextRetryAt = null;
+          restored.lockStatus = 'released';
+          restored.error = msg;
+          restored.lastError = msg;
+          restored.progress = {
+            stage: 'recovered_stale',
+            percent: restored.progress.percent,
+            message: msg,
+            updatedAt: nowIso,
+          };
+          await repo.saveJob(cloneJob(restored));
+          jobsFailedAfterExhaustion += 1;
+        }
+      } else {
+        // Still-valid lease from another live worker: preserve lock & active index so no duplicate runs
+        activeJobByKey.set(restored.jobKey, restored.id);
+        continue;
+      }
+    }
+
+    if (restored.status === 'queued') {
+      activeJobByKey.set(restored.jobKey, restored.id);
+      if (autoExecute) {
+        const params = paramsByJobId.get(restored.id) ?? buildParamsFromPersistedJob(restored);
+        paramsByJobId.set(restored.id, params);
+        const delayMs = restored.nextRetryAt
+          ? Math.max(0, Date.parse(restored.nextRetryAt) - nowMs)
+          : 0;
+        const timer = setTimeout(() => {
+          executionTimers.delete(restored.id);
+          void executeJob(restored, params);
+        }, delayMs);
+        executionTimers.set(restored.id, timer);
+        queuedJobsScheduled += 1;
+      }
+    }
+  }
+
+  return {
+    hydratedJobs: persistedJobs.length,
+    hydratedLocks: persistedLocks.length,
+    expiredLocksReleased: expiredLocks.length,
+    staleJobsRecovered,
+    jobsRequeued,
+    jobsFailedAfterExhaustion,
+    queuedJobsScheduled,
+    completedWorkSkipped,
+  };
+}
+
+// Background stale-job sweep every 30s; .unref() ensures it never blocks process shutdown
+const staleSweepTimer = setInterval(() => {
+  recoverStaleJobs();
+}, 30_000);
+staleSweepTimer.unref();
+
+export function resetJobsForTests(): void {
+  clearJobsCacheForRestart();
+  const mem = getInMemoryStorageRepository();
+  const snap = mem.exportSnapshot();
+  mem.importSnapshot({
+    ...snap,
+    jobs: [],
+    jobLocks: [],
+  });
   activePolicy = { ...DEFAULT_JOB_POLICY };
 }
