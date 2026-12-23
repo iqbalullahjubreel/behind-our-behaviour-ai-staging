@@ -507,17 +507,102 @@ export class LocalDeterministicStoryProvider implements StoryLlmProvider {
   }
 }
 
+export type StoryLlmProviderPreference = 'auto' | 'local' | 'openai_compatible' | 'gemini';
+
+export const GEMINI_OPENAI_COMPAT_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/openai';
+export const GEMINI_DEFAULT_MODEL = 'gemini-4-hydrogen';
+export const OPENAI_DEFAULT_BASE_URL = 'https://api.openai.com/v1';
+export const OPENAI_DEFAULT_MODEL = 'gpt-4o-mini';
+
+export interface OpenAiCompatibleProviderConfig {
+  id: string;
+  name: string;
+  apiKeyEnvVar: 'OPENAI_API_KEY' | 'GEMINI_API_KEY';
+  baseUrlEnvVar: 'LLM_BASE_URL' | 'GEMINI_BASE_URL';
+  modelEnvVar: 'LLM_MODEL' | 'GEMINI_MODEL';
+  defaultBaseUrl: string;
+  defaultModel: string;
+}
+
+export const OPENAI_STORY_LLM_CONFIG: OpenAiCompatibleProviderConfig = {
+  id: 'openai-compatible-llm',
+  name: 'OpenAI-Compatible LLM Provider',
+  apiKeyEnvVar: 'OPENAI_API_KEY',
+  baseUrlEnvVar: 'LLM_BASE_URL',
+  modelEnvVar: 'LLM_MODEL',
+  defaultBaseUrl: OPENAI_DEFAULT_BASE_URL,
+  defaultModel: OPENAI_DEFAULT_MODEL,
+};
+
+export const GEMINI_STORY_LLM_CONFIG: OpenAiCompatibleProviderConfig = {
+  id: 'story-llm-gemini',
+  name: 'Google Gemini Story LLM Provider',
+  apiKeyEnvVar: 'GEMINI_API_KEY',
+  baseUrlEnvVar: 'GEMINI_BASE_URL',
+  modelEnvVar: 'GEMINI_MODEL',
+  defaultBaseUrl: GEMINI_OPENAI_COMPAT_BASE_URL,
+  defaultModel: GEMINI_DEFAULT_MODEL,
+};
+
+/**
+ * Strips credentials, bearer tokens, and common API key patterns from error text before logging or returning.
+ */
+export function redactSecretFromText(raw: string, apiKey?: string): string {
+  let out = String(raw || '');
+  const trimmedKey = apiKey?.trim();
+  if (trimmedKey && trimmedKey.length >= 4) {
+    out = out.split(trimmedKey).join('[REDACTED]');
+  }
+  out = out
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/AIza[0-9A-Za-z_-]{12,}/g, '[REDACTED]')
+    .replace(/sk-[0-9A-Za-z_-]{12,}/g, '[REDACTED]')
+    .replace(/([?&]key=)[^&\s"']+/gi, '$1[REDACTED]');
+  return out;
+}
+
+function parseJsonCompletionContent(rawContent: string): unknown {
+  const trimmed = rawContent.trim();
+  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed);
+  const candidate = fenced ? fenced[1].trim() : trimmed;
+  return JSON.parse(candidate);
+}
+
 /**
  * Replaceable OpenAI-compatible REST LLM adapter.
- * Strictly server-side, HTTPS-only, blocks private/loopback hosts, never fakes responses on error.
+ * Strictly server-side, HTTPS-only, blocks private/loopback hosts, never fakes responses or leaks keys on error.
  */
 export class OpenAiCompatibleLlmProvider implements StoryLlmProvider {
-  readonly id = 'openai-compatible-llm';
-  readonly name = 'OpenAI-Compatible LLM Provider';
+  readonly id: string;
+  readonly name: string;
   readonly isAiProvider = true;
+  readonly config: OpenAiCompatibleProviderConfig;
+
+  constructor(config: OpenAiCompatibleProviderConfig = OPENAI_STORY_LLM_CONFIG) {
+    this.config = config;
+    this.id = config.id;
+    this.name = config.name;
+  }
+
+  getResolvedEndpoint(env: NodeJS.ProcessEnv = process.env): {
+    baseUrl: string;
+    endpoint: string;
+    model: string;
+  } {
+    const baseUrl = validateExternalApiBaseUrl(
+      env[this.config.baseUrlEnvVar],
+      this.config.defaultBaseUrl,
+    );
+    const model = env[this.config.modelEnvVar]?.trim() || this.config.defaultModel;
+    return {
+      baseUrl,
+      endpoint: `${baseUrl}/chat/completions`,
+      model,
+    };
+  }
 
   isAvailable(env: NodeJS.ProcessEnv = process.env): boolean {
-    return Boolean(env.OPENAI_API_KEY?.trim());
+    return Boolean(env[this.config.apiKeyEnvVar]?.trim());
   }
 
   private async callChatJson(
@@ -525,34 +610,41 @@ export class OpenAiCompatibleLlmProvider implements StoryLlmProvider {
     userPrompt: string,
     env: NodeJS.ProcessEnv,
   ): Promise<unknown> {
-    const apiKey = env.OPENAI_API_KEY?.trim();
+    const apiKey = env[this.config.apiKeyEnvVar]?.trim();
     if (!apiKey) {
-      throw new Error('OPENAI_API_KEY is not configured.');
+      throw new Error(`${this.config.apiKeyEnvVar} is not configured.`);
     }
-    const baseUrl = validateExternalApiBaseUrl(env.LLM_BASE_URL, 'https://api.openai.com/v1');
-    const model = env.LLM_MODEL?.trim() || 'gpt-4o-mini';
 
-    const res = await fetch(`${baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model,
-        response_format: { type: 'json_object' },
-        temperature: 0.75,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt },
-        ],
-      }),
-      signal: AbortSignal.timeout(30_000),
-    });
+    const { endpoint, model } = this.getResolvedEndpoint(env);
+
+    let res: Response;
+    try {
+      res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model,
+          response_format: { type: 'json_object' },
+          temperature: 0.75,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt },
+          ],
+        }),
+        signal: AbortSignal.timeout(30_000),
+      });
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : 'Network error calling LLM provider.';
+      throw new Error(`${this.name} request failed: ${redactSecretFromText(rawMsg, apiKey).slice(0, 220)}`);
+    }
 
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
-      throw new Error(`LLM provider returned HTTP ${res.status}: ${errText.slice(0, 200)}`);
+      const safeErr = redactSecretFromText(errText, apiKey).slice(0, 200);
+      throw new Error(`${this.name} returned HTTP ${res.status}: ${safeErr}`);
     }
 
     const json = (await res.json()) as {
@@ -560,9 +652,13 @@ export class OpenAiCompatibleLlmProvider implements StoryLlmProvider {
     };
     const content = json.choices?.[0]?.message?.content;
     if (!content) {
-      throw new Error('LLM provider returned an empty completion.');
+      throw new Error(`${this.name} returned an empty completion.`);
     }
-    return JSON.parse(content);
+    try {
+      return parseJsonCompletionContent(content);
+    } catch {
+      throw new Error(`${this.name} returned invalid JSON completion content.`);
+    }
   }
 
   async generateConcepts(input: {
@@ -602,7 +698,7 @@ export class OpenAiCompatibleLlmProvider implements StoryLlmProvider {
       provider_id: this.id,
       provider_name: this.name,
       is_ai_generated: true,
-      generation_note: 'Generated via configured OpenAI-compatible LLM provider. Human editorial review required.',
+      generation_note: `Generated via ${this.name}. Human editorial review required.`,
     }));
   }
 
@@ -674,29 +770,124 @@ export class OpenAiCompatibleLlmProvider implements StoryLlmProvider {
   }
 }
 
+export class GeminiOpenAiCompatibleLlmProvider extends OpenAiCompatibleLlmProvider {
+  constructor() {
+    super(GEMINI_STORY_LLM_CONFIG);
+  }
+}
+
 let customLlmProviderForTests: StoryLlmProvider | null = null;
 
 export function setStoryLlmProviderForTests(provider: StoryLlmProvider | null): void {
   customLlmProviderForTests = provider;
 }
 
+export interface StoryLlmProviderAvailability {
+  activeAutoProviderId: string;
+  activeAutoProviderName: string;
+  gemini: {
+    configured: boolean;
+    mode: 'configured_unverified' | 'awaiting_credentials';
+    liveVerified: false;
+    model: string;
+    baseUrl: string;
+    missingEnvVars: string[];
+  };
+  openaiCompatible: {
+    configured: boolean;
+    mode: 'configured_unverified' | 'awaiting_credentials';
+    liveVerified: false;
+    model: string;
+    baseUrl: string;
+    missingEnvVars: string[];
+  };
+  note: string;
+}
+
+export function getStoryLlmProviderAvailability(
+  env: NodeJS.ProcessEnv = process.env,
+): StoryLlmProviderAvailability {
+  const gemini = new GeminiOpenAiCompatibleLlmProvider();
+  const openai = new OpenAiCompatibleLlmProvider(OPENAI_STORY_LLM_CONFIG);
+  const geminiConfigured = gemini.isAvailable(env);
+  const openaiConfigured = openai.isAvailable(env);
+  const autoProvider = resolveStoryLlmProvider('auto', env);
+
+  const geminiModel = env.GEMINI_MODEL?.trim() || GEMINI_DEFAULT_MODEL;
+  const openaiModel = env.LLM_MODEL?.trim() || OPENAI_DEFAULT_MODEL;
+
+  let geminiBaseUrl = GEMINI_OPENAI_COMPAT_BASE_URL;
+  try {
+    geminiBaseUrl = gemini.getResolvedEndpoint(env).baseUrl;
+  } catch {
+    geminiBaseUrl = GEMINI_OPENAI_COMPAT_BASE_URL;
+  }
+
+  let openaiBaseUrl = OPENAI_DEFAULT_BASE_URL;
+  try {
+    openaiBaseUrl = openai.getResolvedEndpoint(env).baseUrl;
+  } catch {
+    openaiBaseUrl = OPENAI_DEFAULT_BASE_URL;
+  }
+
+  const note = geminiConfigured
+    ? `Google Gemini (${geminiModel}) is configured via GEMINI_API_KEY (not yet live-verified). OPENAI_API_KEY remains separate for OpenAI LLM/TTS.`
+    : openaiConfigured
+      ? `OpenAI-compatible LLM (${openaiModel}) is configured via OPENAI_API_KEY (not yet live-verified). Set GEMINI_API_KEY to use Gemini.`
+      : 'No external story LLM key configured (GEMINI_API_KEY or OPENAI_API_KEY). Using local deterministic story builder.';
+
+  return {
+    activeAutoProviderId: autoProvider.id,
+    activeAutoProviderName: autoProvider.name,
+    gemini: {
+      configured: geminiConfigured,
+      mode: geminiConfigured ? 'configured_unverified' : 'awaiting_credentials',
+      liveVerified: false,
+      model: geminiModel,
+      baseUrl: geminiBaseUrl,
+      missingEnvVars: geminiConfigured ? [] : ['GEMINI_API_KEY'],
+    },
+    openaiCompatible: {
+      configured: openaiConfigured,
+      mode: openaiConfigured ? 'configured_unverified' : 'awaiting_credentials',
+      liveVerified: false,
+      model: openaiModel,
+      baseUrl: openaiBaseUrl,
+      missingEnvVars: openaiConfigured ? [] : ['OPENAI_API_KEY'],
+    },
+    note,
+  };
+}
+
 export function resolveStoryLlmProvider(
-  preference?: 'auto' | 'local' | 'openai_compatible',
+  preference?: StoryLlmProviderPreference,
   env: NodeJS.ProcessEnv = process.env,
 ): StoryLlmProvider {
   if (customLlmProviderForTests) return customLlmProviderForTests;
   const local = new LocalDeterministicStoryProvider();
-  const remote = new OpenAiCompatibleLlmProvider();
+  const gemini = new GeminiOpenAiCompatibleLlmProvider();
+  const openai = new OpenAiCompatibleLlmProvider(OPENAI_STORY_LLM_CONFIG);
   if (preference === 'local') return local;
-  if (preference === 'openai_compatible') return remote;
-  return remote.isAvailable(env) ? remote : local;
+  if (preference === 'gemini') return gemini;
+  if (preference === 'openai_compatible') return openai;
+  // Safe automatic detection: prefer dedicated GEMINI_API_KEY, then OPENAI_API_KEY, then deterministic local
+  if (gemini.isAvailable(env)) return gemini;
+  if (openai.isAvailable(env)) return openai;
+  return local;
+}
+
+function getMissingKeyLabel(provider: StoryLlmProvider): string {
+  if (provider instanceof OpenAiCompatibleLlmProvider) {
+    return provider.config.apiKeyEnvVar;
+  }
+  return 'GEMINI_API_KEY or OPENAI_API_KEY';
 }
 
 export async function generateStoryConcepts(input: {
   topic: string;
   researchSummary?: string;
   controls: Partial<CreativeControls>;
-  providerPreference?: 'auto' | 'local' | 'openai_compatible';
+  providerPreference?: StoryLlmProviderPreference;
   allowFallbackOnError?: boolean;
   env?: NodeJS.ProcessEnv;
 }): Promise<{
@@ -743,7 +934,7 @@ export async function generateStoryConcepts(input: {
 
   try {
     if (!provider.isAvailable(env)) {
-      throw new Error(`${provider.name} is not configured (missing OPENAI_API_KEY).`);
+      throw new Error(`${provider.name} is not configured (missing ${getMissingKeyLabel(provider)}).`);
     }
     const concepts = await provider.generateConcepts({ topic: input.topic, researchSummary: input.researchSummary, controls, env });
     return {
@@ -756,7 +947,8 @@ export async function generateStoryConcepts(input: {
       provider_error: null,
     };
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'LLM concept generation failed.';
+    const rawMsg = err instanceof Error ? err.message : 'LLM concept generation failed.';
+    const msg = redactSecretFromText(rawMsg, provider instanceof OpenAiCompatibleLlmProvider ? env[provider.config.apiKeyEnvVar] : undefined);
     if (input.allowFallbackOnError) {
       const local = new LocalDeterministicStoryProvider();
       const concepts = await local.generateConcepts({ topic: input.topic, researchSummary: input.researchSummary, controls });
@@ -780,7 +972,7 @@ export async function generateStoryConcepts(input: {
 export async function generateNarrativeScriptWithProvider(input: {
   universe: StoryUniverseContext;
   controls: CreativeControls;
-  providerPreference?: 'auto' | 'local' | 'openai_compatible';
+  providerPreference?: StoryLlmProviderPreference;
   allowFallbackOnError?: boolean;
   env?: NodeJS.ProcessEnv;
 }): Promise<GeneratedScriptResult> {
@@ -804,7 +996,7 @@ export async function generateNarrativeScriptWithProvider(input: {
 
   try {
     if (!provider.isAvailable(env)) {
-      throw new Error(`${provider.name} is not configured (missing OPENAI_API_KEY).`);
+      throw new Error(`${provider.name} is not configured (missing ${getMissingKeyLabel(provider)}).`);
     }
     const draft = await provider.generateScript({ universe: input.universe, controls: input.controls, env });
     return {
@@ -818,7 +1010,8 @@ export async function generateNarrativeScriptWithProvider(input: {
       generation_note: `Generated via ${provider.name}. Review carefully for factual integrity and pacing before approval.`,
     };
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'LLM script generation failed.';
+    const rawMsg = err instanceof Error ? err.message : 'LLM script generation failed.';
+    const msg = redactSecretFromText(rawMsg, provider instanceof OpenAiCompatibleLlmProvider ? env[provider.config.apiKeyEnvVar] : undefined);
     if (input.allowFallbackOnError) {
       const local = new LocalDeterministicStoryProvider();
       const draft = await local.generateScript({ universe: input.universe, controls: input.controls });

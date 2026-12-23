@@ -87,7 +87,11 @@ import {
   synthesizeProductionNarrationForPackage,
   updateProductionScript,
 } from './src/server/production.js';
-import { CREATIVE_OPTIONS, generateStoryConcepts } from './src/server/creativeEngine.js';
+import {
+  CREATIVE_OPTIONS,
+  generateStoryConcepts,
+  getStoryLlmProviderAvailability,
+} from './src/server/creativeEngine.js';
 import { DEFAULT_VOICE_SETTINGS } from './src/server/narration.js';
 import {
   VisualAssetSource,
@@ -989,6 +993,7 @@ export function createApp(options?: {
     return res.json({
       ...getProviderRegistryStatus(),
       providerAvailability: {
+        storyLlm: getStoryLlmProviderAvailability(),
         tts: getTtsProviderAvailability(),
         imageGen: getImageProviderAvailability(),
       },
@@ -1001,6 +1006,7 @@ export function createApp(options?: {
       defaultVoice: DEFAULT_VOICE_SETTINGS,
       providers: getProviderRegistryStatus(),
       providerAvailability: {
+        storyLlm: getStoryLlmProviderAvailability(),
         tts: getTtsProviderAvailability(),
         imageGen: getImageProviderAvailability(),
       },

@@ -277,9 +277,11 @@ export function getProviderRegistryStatus(env: NodeJS.ProcessEnv = process.env):
   providers: ProviderCapabilityStatus[];
 } {
   const toolchain = detectMediaToolchain();
+  const gemini = hasEnv(env, ['GEMINI_API_KEY']);
   const openai = hasEnv(env, ['OPENAI_API_KEY']);
   const eleven = hasEnv(env, ['ELEVENLABS_API_KEY']);
   const imageGen = hasEnv(env, ['IMAGE_GEN_API_KEY']);
+  const geminiModel = env.GEMINI_MODEL?.trim() || 'gemini-4-hydrogen';
   const publishing = getPublishingAdapterStatuses(env);
 
   const providers: ProviderCapabilityStatus[] = [
@@ -335,9 +337,23 @@ export function getProviderRegistryStatus(env: NodeJS.ProcessEnv = process.env):
         'Generates story concepts, opening hooks, spoken-word scripts, emotional progression, and curiosity loops locally with zero paid API keys. Clearly labeled non-AI.',
     },
     {
+      id: 'story-llm-gemini',
+      category: 'llm_story',
+      stage: '4 — Story-to-Script Engine (Gemini)',
+      name: 'Google Gemini Story LLM Adapter',
+      mode: gemini.ok ? 'configured_unverified' : 'awaiting_credentials',
+      credentialsConfigured: gemini.ok,
+      clientImplemented: true,
+      liveVerified: false,
+      missingEnvVars: gemini.missing,
+      description: gemini.ok
+        ? `GEMINI_API_KEY detected and OpenAI-compatible client implemented (not yet live-verified). Uses model "${geminiModel}" at https://generativelanguage.googleapis.com/v1beta/openai/chat/completions (separate from OPENAI_API_KEY).`
+        : 'Optional Google Gemini story LLM adapter via OpenAI-compatible endpoint. Set GEMINI_API_KEY (and optional GEMINI_MODEL, default "gemini-4-hydrogen") on the server. Kept completely separate from OPENAI_API_KEY.',
+    },
+    {
       id: 'story-llm-openai-compat',
       category: 'llm_story',
-      stage: '4 — Story-to-Script Engine (LLM)',
+      stage: '4 — Story-to-Script Engine (OpenAI-Compatible)',
       name: 'OpenAI-Compatible LLM Adapter',
       mode: openai.ok ? 'configured_unverified' : 'awaiting_credentials',
       credentialsConfigured: openai.ok,

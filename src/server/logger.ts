@@ -41,9 +41,17 @@ const SENSITIVE_KEY_PATTERN = /(token|secret|password|apikey|api_key|authorizati
 
 const logBuffer: StructuredLogEntry[] = [];
 
+function scrubSensitivePatterns(text: string): string {
+  return text
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/AIza[0-9A-Za-z_-]{12,}/g, '[REDACTED]')
+    .replace(/sk-[0-9A-Za-z_-]{12,}/g, '[REDACTED]')
+    .replace(/([?&]key=)[^&\s"']+/gi, '$1[REDACTED]');
+}
+
 function redactValue(value: unknown, depth = 0): unknown {
   if (depth > 4 || value === null || value === undefined) return value;
-  if (typeof value === 'string') return value.slice(0, 600);
+  if (typeof value === 'string') return scrubSensitivePatterns(value).slice(0, 600);
   if (typeof value === 'number' || typeof value === 'boolean') return value;
   if (Array.isArray(value)) {
     return value.slice(0, 20).map((item) => redactValue(item, depth + 1));
@@ -59,7 +67,7 @@ function redactValue(value: unknown, depth = 0): unknown {
     }
     return out;
   }
-  return String(value).slice(0, 200);
+  return scrubSensitivePatterns(String(value)).slice(0, 200);
 }
 
 export function logEvent(input: {
@@ -77,7 +85,7 @@ export function logEvent(input: {
     timestamp: new Date().toISOString(),
     level: input.level ?? 'info',
     category: input.category,
-    message: String(input.message).slice(0, 1000),
+    message: scrubSensitivePatterns(String(input.message)).slice(0, 1000),
     storyId: input.storyId ?? null,
     productionId: input.productionId ?? null,
     jobId: input.jobId ?? null,

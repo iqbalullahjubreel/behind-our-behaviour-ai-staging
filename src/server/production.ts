@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   CreativeControls,
+  StoryLlmProviderPreference,
   StoryPacing,
   StorytellingStyle,
   generateNarrativeScriptWithProvider,
@@ -611,7 +612,7 @@ export async function createProductionFromStory(
     audience?: string;
     includeDialogue?: boolean;
     targetDurationSeconds?: number;
-    providerPreference?: 'auto' | 'local' | 'openai_compatible';
+    providerPreference?: StoryLlmProviderPreference;
     actor?: ProductionActor | null;
   },
 ): Promise<ProductionPackage> {
@@ -2118,7 +2119,7 @@ export async function runEndToEndProductionPipeline(
     audience?: string;
     includeDialogue?: boolean;
     targetDurationSeconds?: number;
-    providerPreference?: 'auto' | 'local' | 'openai_compatible';
+    providerPreference?: StoryLlmProviderPreference;
     actor?: ProductionActor | null;
     onProgress?: (stage: string, percent: number, message: string) => void;
   },
