@@ -6,6 +6,11 @@ import {
   resolveSafeMediaPath,
   sanitizeIdSegment,
 } from './media.js';
+import {
+  buildNarrationObjectKey,
+  getMediaStorageProvider,
+  type MediaStorageMode,
+} from './mediaStorage.js';
 import { detectMediaToolchain } from './providers.js';
 
 const execFileAsync = promisify(execFile);
@@ -410,6 +415,9 @@ export async function synthesizeProductionNarration(input: {
       voiceUsed: string;
       settings: VoiceSettings;
       fileName: string;
+      object_key: string;
+      storage_provider: MediaStorageMode;
+      storage_durable: boolean;
       mimeType: 'audio/mpeg' | 'audio/wav';
       bytes: number;
       totalDurationSeconds: number;
@@ -544,7 +552,12 @@ export async function synthesizeProductionNarration(input: {
     await fs.writeFile(combinedPath, Buffer.concat(parts));
   }
 
-  const stat = await fs.stat(combinedPath);
+  const combinedBuffer = await fs.readFile(combinedPath);
+  const objectRef = await getMediaStorageProvider().putObject(
+    buildNarrationObjectKey(safeId, combinedName),
+    combinedBuffer,
+    mimeType,
+  );
   const combinedDuration =
     (await probeMediaDurationSeconds(combinedPath)) ??
     Number(sceneTimings.reduce((sum, s) => sum + s.durationSeconds, 0).toFixed(2));
@@ -556,8 +569,11 @@ export async function synthesizeProductionNarration(input: {
     voiceUsed,
     settings,
     fileName: combinedName,
+    object_key: objectRef.object_key,
+    storage_provider: objectRef.storage_provider,
+    storage_durable: objectRef.storage_durable,
     mimeType,
-    bytes: stat.size,
+    bytes: combinedBuffer.length,
     totalDurationSeconds: combinedDuration,
     sceneTimings,
   };

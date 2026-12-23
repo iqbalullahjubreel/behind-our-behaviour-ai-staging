@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { getServerConfig } from './config.js';
 import type { DossierActor, DossierReviewStatus, ResearchDossier } from './dossier.js';
+import { logEvent } from './logger.js';
+import { getMediaStorageStatus, type MediaStorageStatus } from './mediaStorage.js';
 import type { ProductionPackage } from './production.js';
 import type { PublishRecord, PublishStatus } from './publishing.js';
 import type { WorkflowRun, WorkflowSchedule } from './scheduler.js';
@@ -10,7 +12,7 @@ import type { BackgroundJob } from './jobs.js';
 
 export type PersistenceMode = 'in-memory' | 'supabase-postgres';
 
-export const STAGE_2A_SCHEMA_VERSION = '202612220002';
+export const STAGE_2A_SCHEMA_VERSION = '202612220003';
 
 export const DURABLE_DOMAINS = [
   'stories_continuity',
@@ -80,6 +82,20 @@ export interface RecoverySummary {
   completedWorkSkipped: number;
 }
 
+export interface RepositoryWriteErrorRecord {
+  timestamp: string;
+  context: string;
+  message: string;
+}
+
+export interface WriteHealthStatus {
+  pendingCount: number;
+  failureCount: number;
+  lastFailureAt: string | null;
+  lastError: string | null;
+  recentErrors: RepositoryWriteErrorRecord[];
+}
+
 export interface StorageStatus {
   mode: PersistenceMode;
   durable: boolean;
@@ -91,6 +107,8 @@ export interface StorageStatus {
   managedDomains: readonly DurableDomain[];
   lastHydratedAt: string | null;
   lastRecoverySummary: RecoverySummary | null;
+  mediaStorage: MediaStorageStatus;
+  writeHealth: WriteHealthStatus;
 }
 
 export interface InMemoryStorageSnapshot {
@@ -449,6 +467,7 @@ export class InMemoryStorageRepository implements StorageRepository {
     leaseExpiresAt: string,
     nowMs = Date.now(),
   ): Promise<boolean> {
+    await this.releaseExpiredLocks(nowMs);
     const job = this.jobs.get(jobId);
     if (!job) return false;
     if (job.status !== 'queued' || job.recoveredAt !== null) return false;
@@ -456,7 +475,27 @@ export class InMemoryStorageRepository implements StorageRepository {
       const retryMs = Date.parse(job.nextRetryAt);
       if (Number.isFinite(retryMs) && retryMs > nowMs) return false;
     }
+
+    // Atomically verify/acquire all required locks before transitioning job status so ownership never diverges.
+    const lockKeys = Array.from(new Set(job.lockKeys.filter(Boolean))).sort();
+    for (const key of lockKeys) {
+      const existing = this.jobLocks.get(key);
+      if (existing && existing.ownerJobId !== jobId) {
+        return false;
+      }
+    }
+
     const nowIso = new Date(nowMs).toISOString();
+    for (const key of lockKeys) {
+      const existing = this.jobLocks.get(key);
+      this.jobLocks.set(key, {
+        key,
+        ownerJobId: jobId,
+        acquiredAt: existing?.ownerJobId === jobId ? existing.acquiredAt : nowIso,
+        leaseExpiresAt,
+      });
+    }
+
     job.status = 'running';
     if (!job.startedAt) job.startedAt = nowIso;
     job.nextRetryAt = null;
@@ -554,9 +593,14 @@ export class InMemoryStorageRepository implements StorageRepository {
 
   async listPublishHistory(publishId: string): Promise<PublishHistoryEntry[]> {
     const list = this.publishHistory.get(publishId) ?? [];
-    return [...list]
-      .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
-      .map((e) => structuredClone(e));
+    return list
+      .map((entry, index) => ({ entry, index }))
+      .sort(
+        (a, b) =>
+          Date.parse(b.entry.created_at) - Date.parse(a.entry.created_at) ||
+          b.index - a.index,
+      )
+      .map(({ entry }) => structuredClone(entry));
   }
 
   async clearAllForTests(): Promise<void> {
@@ -885,6 +929,9 @@ export class SupabaseStorageRepository implements StorageRepository {
         mime_type: asset.mime_type,
         file_name: asset.file_name,
         bytes: asset.bytes,
+        object_key: asset.object_key ?? null,
+        storage_provider: asset.storage_provider ?? 'local-fs',
+        storage_durable: asset.storage_durable ?? false,
         payload: asset,
         created_at: asset.created_at,
       },
@@ -971,28 +1018,38 @@ export class SupabaseStorageRepository implements StorageRepository {
     leaseExpiresAt: string | null,
     nowMs = Date.now(),
   ): Promise<{ ok: true } | { ok: false; lockKey: string; ownerJobId: string }> {
-    await this.releaseExpiredLocks(nowMs);
-    const existingLocks = await this.listJobLocks();
-    for (const key of lockKeys) {
-      const existing = existingLocks.find((l) => l.key === key);
-      if (existing && existing.ownerJobId !== ownerJobId) {
-        return { ok: false, lockKey: key, ownerJobId: existing.ownerJobId };
-      }
+    const uniqueSortedKeys = Array.from(new Set(lockKeys.filter(Boolean))).sort();
+    if (uniqueSortedKeys.length === 0) {
+      return { ok: true };
     }
-    const acquiredAt = new Date(nowMs).toISOString();
-    await this.request(
-      'POST',
-      'job_locks',
-      { on_conflict: 'lock_key' },
-      lockKeys.map((key) => ({
-        lock_key: key,
-        owner_job_id: ownerJobId,
-        acquired_at: acquiredAt,
-        lease_expires_at: leaseExpiresAt,
-      })),
-      { Prefer: 'resolution=ignore-duplicates,return=minimal' },
-    );
-    return { ok: true };
+
+    const res = await this.request<
+      Array<{ ok: boolean; lock_key: string | null; owner_job_id: string | null }>
+    >('POST', 'rpc/acquire_job_locks', undefined, {
+      p_owner_job_id: ownerJobId,
+      p_lock_keys: uniqueSortedKeys,
+      p_lease_expires_at: leaseExpiresAt,
+      p_now: new Date(nowMs).toISOString(),
+    });
+
+    const row = Array.isArray(res) ? res[0] : undefined;
+    if (!row || typeof row.ok !== 'boolean') {
+      throw new Error('Atomic acquire_job_locks RPC returned an unexpected response.');
+    }
+
+    if (row.ok) {
+      return { ok: true };
+    }
+
+    if (!row.lock_key || !row.owner_job_id) {
+      throw new Error('Atomic acquire_job_locks RPC reported conflict without conflicting owner details.');
+    }
+
+    return {
+      ok: false,
+      lockKey: row.lock_key,
+      ownerJobId: row.owner_job_id,
+    };
   }
 
   async releaseLock(key: string, ownerJobId: string): Promise<boolean> {
@@ -1029,12 +1086,28 @@ export class SupabaseStorageRepository implements StorageRepository {
     leaseExpiresAt: string,
     nowMs = Date.now(),
   ): Promise<boolean> {
-    const res = await this.request<boolean>('POST', 'rpc/claim_background_job', undefined, {
+    const job = await this.getJob(jobId);
+    if (!job) return false;
+    const uniqueSortedKeys = Array.from(new Set(job.lockKeys.filter(Boolean))).sort();
+
+    const res = await this.request<
+      Array<{
+        claimed: boolean;
+        conflict_lock_key: string | null;
+        conflict_owner_job_id: string | null;
+      }>
+    >('POST', 'rpc/claim_and_lock_background_job', undefined, {
       p_job_id: jobId,
+      p_lock_keys: uniqueSortedKeys,
       p_lease_expires_at: leaseExpiresAt,
       p_now: new Date(nowMs).toISOString(),
     });
-    return res === true;
+
+    const row = Array.isArray(res) ? res[0] : undefined;
+    if (!row || typeof row.claimed !== 'boolean') {
+      throw new Error('Atomic claim_and_lock_background_job RPC returned an unexpected response.');
+    }
+    return row.claimed === true;
   }
 
   async listSchedules(): Promise<WorkflowSchedule[]> {
@@ -1267,6 +1340,8 @@ export function getStorageStatus(): StorageStatus {
     managedDomains: DURABLE_DOMAINS,
     lastHydratedAt,
     lastRecoverySummary: lastRecoverySummary ? structuredClone(lastRecoverySummary) : null,
+    mediaStorage: getMediaStorageStatus(),
+    writeHealth: getWriteHealthStatus(),
   };
 }
 
@@ -1274,18 +1349,85 @@ export function createHistoryId(prefix: string): string {
   return `${prefix}-${randomUUID()}`;
 }
 
-// Tracks best-effort background write-through promises for synchronous callers so tests/shutdown can flush them.
+// Tracks asynchronous write-through promises and NEVER silently swallows failures.
 const pendingWrites = new Set<Promise<unknown>>();
+const MAX_RECENT_WRITE_ERRORS = 20;
+let writeFailureCount = 0;
+let lastWriteFailureAt: string | null = null;
+let lastWriteError: string | null = null;
+const recentWriteErrors: RepositoryWriteErrorRecord[] = [];
 
-export function trackRepositoryWrite(promise: Promise<unknown>): void {
-  const tracked = promise.catch(() => undefined).finally(() => {
-    pendingWrites.delete(tracked);
+function recordWriteFailure(context: string, err: unknown): RepositoryWriteErrorRecord {
+  const cfg = getServerConfig();
+  const rawMessage = err instanceof Error ? err.message : String(err);
+  const safeMessage = scrubSecretFromError(rawMessage, cfg.supabaseSecretKey).slice(0, 500);
+  const timestamp = new Date().toISOString();
+
+  writeFailureCount += 1;
+  lastWriteFailureAt = timestamp;
+  lastWriteError = safeMessage;
+
+  const entry: RepositoryWriteErrorRecord = {
+    timestamp,
+    context,
+    message: safeMessage,
+  };
+  recentWriteErrors.unshift(entry);
+  if (recentWriteErrors.length > MAX_RECENT_WRITE_ERRORS) {
+    recentWriteErrors.length = MAX_RECENT_WRITE_ERRORS;
+  }
+
+  logEvent({
+    level: 'error',
+    category: 'system',
+    message: `Repository persistence write failed (${context}): ${safeMessage}`,
   });
+
+  return entry;
+}
+
+export function getWriteHealthStatus(): WriteHealthStatus {
+  return {
+    pendingCount: pendingWrites.size,
+    failureCount: writeFailureCount,
+    lastFailureAt: lastWriteFailureAt,
+    lastError: lastWriteError,
+    recentErrors: recentWriteErrors.map((e) => ({ ...e })),
+  };
+}
+
+export function resetWriteHealthForTests(): void {
+  writeFailureCount = 0;
+  lastWriteFailureAt = null;
+  lastWriteError = null;
+  recentWriteErrors.length = 0;
+}
+
+export function trackRepositoryWrite(promise: Promise<unknown>, context = 'repository_write'): void {
+  const tracked = promise
+    .catch((err) => {
+      recordWriteFailure(context, err);
+    })
+    .finally(() => {
+      pendingWrites.delete(tracked);
+    });
   pendingWrites.add(tracked);
 }
 
-export async function flushPendingRepositoryWrites(): Promise<void> {
+export async function flushPendingRepositoryWrites(options?: {
+  throwOnError?: boolean;
+}): Promise<void> {
+  const failureCountBefore = writeFailureCount;
   while (pendingWrites.size > 0) {
     await Promise.allSettled(Array.from(pendingWrites));
+  }
+  const newFailures = writeFailureCount - failureCountBefore;
+  if (options?.throwOnError && newFailures > 0) {
+    const errors = recentWriteErrors.slice(0, newFailures);
+    throw new Error(
+      `Repository flush encountered ${newFailures} failed write(s): ${errors
+        .map((e) => `${e.context}: ${e.message}`)
+        .join('; ')}`,
+    );
   }
 }

@@ -1,16 +1,22 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import {
+  LOCAL_MEDIA_BASE_DIR,
+  buildAmbientObjectKey,
+  buildNarrationObjectKey,
+  buildRenderArtifactObjectKey,
+  buildStoryboardObjectKey,
+  getMediaStorageProvider,
+  removeLocalMediaObjectsForTests,
+  type MediaStorageMode,
+} from './mediaStorage.js';
 import { detectMediaToolchain } from './providers.js';
 
 const execFileAsync = promisify(execFile);
 
-const workerSuffix = process.env.VITEST_WORKER_ID
-  ? `-w${process.env.VITEST_WORKER_ID.replace(/[^a-zA-Z0-9_-]/g, '')}`
-  : '';
-export const MEDIA_BASE_DIR = path.resolve(os.tmpdir(), `bob-staging-media${workerSuffix}`);
+export const MEDIA_BASE_DIR = LOCAL_MEDIA_BASE_DIR;
 
 export type AspectRatio = '9:16' | '16:9' | '1:1';
 export type RenderProfile = 'full_hd' | 'preview';
@@ -320,7 +326,17 @@ export async function renderAmbientAudioWav(input: {
   productionId: string;
   durationSeconds: number;
   preset: BgmPreset;
-}): Promise<{ ok: true; filePath: string; bytes: number } | { ok: false; error: string }> {
+}): Promise<
+  | {
+      ok: true;
+      filePath: string;
+      bytes: number;
+      object_key: string;
+      storage_provider: MediaStorageMode;
+      storage_durable: boolean;
+    }
+  | { ok: false; error: string }
+> {
   const toolchain = detectMediaToolchain();
   if (!toolchain.ffmpegAvailable || !toolchain.ffmpegPath) {
     return { ok: false, error: 'FFmpeg not available for ambient WAV synthesis.' };
@@ -351,8 +367,20 @@ export async function renderAmbientAudioWav(input: {
       ],
       { cwd: dir, timeout: 20_000 },
     );
-    const stat = await fs.stat(outPath);
-    return { ok: true, filePath: outPath, bytes: stat.size };
+    const wavBuffer = await fs.readFile(outPath);
+    const objectRef = await getMediaStorageProvider().putObject(
+      buildAmbientObjectKey(input.productionId),
+      wavBuffer,
+      'audio/wav',
+    );
+    return {
+      ok: true,
+      filePath: outPath,
+      bytes: wavBuffer.length,
+      object_key: objectRef.object_key,
+      storage_provider: objectRef.storage_provider,
+      storage_durable: objectRef.storage_durable,
+    };
   } catch (err) {
     return {
       ok: false,
@@ -442,6 +470,7 @@ export async function renderMp4Video(input: {
   watermarkOpacity: number;
   bgmPreset: BgmPreset;
   bgmVolume: number;
+  renderId?: string;
   narrationAudioFileName?: string | null;
   includeAmbientBed?: boolean;
   transition?: 'cut' | 'fade';
@@ -452,6 +481,9 @@ export async function renderMp4Video(input: {
       ok: true;
       filePath: string;
       bytes: number;
+      object_key: string;
+      storage_provider: MediaStorageMode;
+      storage_durable: boolean;
       width: number;
       height: number;
       renderProfile: RenderProfile;
@@ -874,10 +906,19 @@ export async function renderMp4Video(input: {
     if (!verification.valid) {
       return { ok: false, error: verification.reason || 'Rendered MP4 failed integrity verification.' };
     }
+    const mp4Buffer = await fs.readFile(outPath);
+    const objectRef = await getMediaStorageProvider().putObject(
+      buildRenderArtifactObjectKey(safeId, input.renderId || 'latest', 'mp4'),
+      mp4Buffer,
+      'video/mp4',
+    );
     return {
       ok: true,
       filePath: outPath,
       bytes: verification.bytes,
+      object_key: objectRef.object_key,
+      storage_provider: objectRef.storage_provider,
+      storage_durable: objectRef.storage_durable,
       width: verification.width ?? dims.width,
       height: verification.height ?? dims.height,
       renderProfile,
@@ -1029,10 +1070,43 @@ export async function writeStoryboardSvgFile(
     `scene-${Math.max(1, Math.floor(sceneNumber))}.svg`,
   );
   await fs.writeFile(filePath, svg, 'utf8');
+  await getMediaStorageProvider().putObject(
+    buildStoryboardObjectKey(productionId, sceneNumber),
+    Buffer.from(svg, 'utf8'),
+    'image/svg+xml',
+  );
   return filePath;
 }
 
-export async function readMediaBuffer(productionId: string, fileName: string): Promise<Buffer | null> {
+export async function readMediaBuffer(
+  productionId: string,
+  fileName: string,
+  objectKey?: string | null,
+): Promise<Buffer | null> {
+  const storage = getMediaStorageProvider();
+  if (objectKey) {
+    const stored = await storage.getObject(objectKey);
+    if (stored) return stored;
+  }
+
+  try {
+    if (fileName === 'ambient.wav') {
+      const stored = await storage.getObject(buildAmbientObjectKey(productionId));
+      if (stored) return stored;
+    } else if (/^scene-\d+\.svg$/.test(fileName)) {
+      const num = Number(fileName.replace(/^scene-(\d+)\.svg$/, '$1'));
+      if (Number.isInteger(num) && num > 0) {
+        const stored = await storage.getObject(buildStoryboardObjectKey(productionId, num));
+        if (stored) return stored;
+      }
+    } else if (fileName.startsWith('narration')) {
+      const stored = await storage.getObject(buildNarrationObjectKey(productionId, fileName));
+      if (stored) return stored;
+    }
+  } catch {
+    // Fall through to local temp fallback for legacy/unmigrated files
+  }
+
   try {
     const filePath = resolveSafeMediaPath(sanitizeIdSegment(productionId), fileName);
     return await fs.readFile(filePath);
@@ -1042,5 +1116,6 @@ export async function readMediaBuffer(productionId: string, fileName: string): P
 }
 
 export async function removeAllMediaForTests(): Promise<void> {
+  await removeLocalMediaObjectsForTests();
   await fs.rm(MEDIA_BASE_DIR, { recursive: true, force: true }).catch(() => undefined);
 }

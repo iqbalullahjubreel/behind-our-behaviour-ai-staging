@@ -9,6 +9,7 @@ export interface ServerConfig {
   supabaseUrl: string;
   supabaseSecretKey: string;
   supabaseConfigured: boolean;
+  stagingMediaBucket: string;
 }
 
 const VALID_APP_ENVS: ReadonlySet<string> = new Set([
@@ -20,7 +21,27 @@ const VALID_APP_ENVS: ReadonlySet<string> = new Set([
 
 const REMOTE_SUPABASE_HOST_PATTERN = /(^|\.)(supabase\.co|supabase\.in|supabase\.net)$/i;
 const PRODUCTION_HOST_LABEL_PATTERN = /(^|[.-])(prod|production|live)([.-]|$)/i;
+const PRODUCTION_BUCKET_LABEL_PATTERN = /(^|[._-])(prod|production|live)([._-]|$)/i;
+const VALID_BUCKET_NAME_PATTERN = /^[a-z0-9][a-z0-9._-]{1,62}$/;
 const LOCAL_DEV_HOSTS: ReadonlySet<string> = new Set(['localhost', '127.0.0.1', '::1']);
+
+export function validateStagingMediaBucketName(rawBucket: string): string {
+  const bucket = rawBucket.trim();
+  if (!bucket) {
+    throw new Error('STAGING_MEDIA_BUCKET is required when configuring staging object storage.');
+  }
+  if (!VALID_BUCKET_NAME_PATTERN.test(bucket)) {
+    throw new Error(
+      `Invalid STAGING_MEDIA_BUCKET "${bucket}". Expected 2-63 lowercase letters, numbers, dots, underscores, or hyphens.`,
+    );
+  }
+  if (PRODUCTION_BUCKET_LABEL_PATTERN.test(bucket)) {
+    throw new Error(
+      `Staging safety guard rejected production-labeled media bucket "${bucket}" while APP_ENV=staging.`,
+    );
+  }
+  return bucket;
+}
 
 function parseAppEnv(raw: string | undefined): AppEnv {
   const normalized = raw?.trim().toLowerCase() || 'staging';
@@ -214,10 +235,14 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerCo
 
   const supabaseUrl = env.SUPABASE_URL?.trim().replace(/\/+$/, '') || '';
   const supabaseSecretKey = env.SUPABASE_SECRET_KEY?.trim() || '';
+  const rawStagingMediaBucket = env.STAGING_MEDIA_BUCKET?.trim() || '';
 
   if (appEnv === 'staging') {
     assertStagingSupabaseSafe(env, supabaseUrl, supabaseSecretKey);
     assertStagingDatabaseUrlsSafe(env);
+    if (rawStagingMediaBucket) {
+      validateStagingMediaBucketName(rawStagingMediaBucket);
+    }
   }
 
   const parsedServerPort = env.SERVER_PORT ? Number(env.SERVER_PORT) : 3000;
@@ -235,6 +260,7 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerCo
     supabaseUrl,
     supabaseSecretKey,
     supabaseConfigured: Boolean(supabaseUrl && supabaseSecretKey),
+    stagingMediaBucket: rawStagingMediaBucket,
   };
 }
 

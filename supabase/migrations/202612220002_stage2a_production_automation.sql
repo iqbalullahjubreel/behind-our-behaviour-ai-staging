@@ -216,6 +216,7 @@ create or replace function public.release_expired_job_locks(p_now timestamptz de
 returns integer
 language plpgsql
 security definer
+set search_path = pg_catalog, public
 as $$
 declare
   v_deleted integer := 0;
@@ -228,6 +229,9 @@ begin
 end;
 $$;
 
+revoke execute on function public.release_expired_job_locks(timestamptz) from public, anon, authenticated;
+grant execute on function public.release_expired_job_locks(timestamptz) to service_role;
+
 -- Atomic RPC: claim a queued job for execution (prevents duplicate execution across workers).
 create or replace function public.claim_background_job(
   p_job_id text,
@@ -237,6 +241,7 @@ create or replace function public.claim_background_job(
 returns boolean
 language plpgsql
 security definer
+set search_path = pg_catalog, public
 as $$
 declare
   v_updated integer := 0;
@@ -257,11 +262,15 @@ begin
 end;
 $$;
 
+revoke execute on function public.claim_background_job(text, timestamptz, timestamptz) from public, anon, authenticated;
+grant execute on function public.claim_background_job(text, timestamptz, timestamptz) to service_role;
+
 -- Atomic RPC: claim due schedules and advance next_run_at so downtime never double-fires runs.
 create or replace function public.claim_due_schedules(p_now timestamptz default now())
 returns setof public.workflow_schedules
 language sql
 security definer
+set search_path = pg_catalog, public
 as $$
   with due as (
     select id, interval_minutes
@@ -286,3 +295,6 @@ as $$
   where s.id = due.id
   returning s.*;
 $$;
+
+revoke execute on function public.claim_due_schedules(timestamptz) from public, anon, authenticated;
+grant execute on function public.claim_due_schedules(timestamptz) to service_role;

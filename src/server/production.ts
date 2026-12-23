@@ -7,6 +7,7 @@ import {
   generateNarrativeScriptWithProvider,
 } from './creativeEngine.js';
 import { logEvent } from './logger.js';
+import type { MediaStorageMode } from './mediaStorage.js';
 import { getStorageRepository } from './repository.js';
 import {
   AspectRatio,
@@ -141,15 +142,19 @@ export interface AudioProduction {
   scene_timings?: AudioSceneTiming[];
   ambient_wav_ready: boolean;
   ambient_wav_bytes: number;
+  ambient_object_key?: string | null;
   ambient_error: string | null;
   narration_status: NarrationStatus;
   narration_audio_ready: boolean;
   narration_audio_bytes: number;
   narration_audio_file: string | null;
+  narration_object_key?: string | null;
   narration_mime_type: string | null;
   narration_duration_seconds: number;
   narration_provider_id: string | null;
   narration_error: string | null;
+  storage_provider?: MediaStorageMode;
+  storage_durable?: boolean;
   is_actual_narration: boolean;
   voiceover_status: 'mock_cue_sheet_awaiting_tts' | 'synthesized_tts_ready' | 'tts_error';
   is_simulated_voice: boolean;
@@ -174,6 +179,9 @@ export interface VisualStoryboardFrame {
   asset_id?: string | null;
   asset_source?: VisualAssetSource;
   mime_type?: 'image/svg+xml' | 'image/png';
+  object_key?: string | null;
+  storage_provider?: MediaStorageMode;
+  storage_durable?: boolean;
   svg_ready: boolean;
   asset_kind: 'svg_storyboard_preview' | 'ai_scene_image';
   is_ai_generated: boolean;
@@ -212,6 +220,9 @@ export interface RenderArtifact {
   mp4_artifact_ready: boolean;
   mp4_size_bytes: number;
   mp4_duration_seconds: number;
+  object_key?: string | null;
+  storage_provider?: MediaStorageMode;
+  storage_durable?: boolean;
   render_kind: 'storyboard_preview_mp4' | 'completed_narrated_mp4' | 'package_only';
   visual_assembly_mode: VisualAssemblyMode;
   scene_frames_assembled: number;
@@ -1047,17 +1058,25 @@ export async function generateAudioProduction(
     cue_sheet: cueSheet,
     ambient_wav_ready: wavResult.ok,
     ambient_wav_bytes: wavResult.ok ? wavResult.bytes : 0,
+    ambient_object_key: wavResult.ok ? wavResult.object_key : prod.audio?.ambient_object_key ?? null,
     ambient_error: wavResult.ok ? null : wavResult.error,
     narration_status: prod.audio?.narration_status ?? 'unavailable',
     narration_audio_ready: prod.audio?.narration_audio_ready ?? false,
     narration_audio_bytes: prod.audio?.narration_audio_bytes ?? 0,
     narration_audio_file: prod.audio?.narration_audio_file ?? null,
+    narration_object_key: prod.audio?.narration_object_key ?? null,
     narration_mime_type: prod.audio?.narration_mime_type ?? null,
     narration_duration_seconds: prod.audio?.narration_duration_seconds ?? 0,
     narration_provider_id: prod.audio?.narration_provider_id ?? null,
     narration_error:
       prod.audio?.narration_error ??
       'No TTS narration provider connected yet. Ambient bed is NOT narration.',
+    storage_provider: wavResult.ok
+      ? wavResult.storage_provider
+      : prod.audio?.storage_provider ?? 'local-fs',
+    storage_durable: wavResult.ok
+      ? wavResult.storage_durable
+      : prod.audio?.storage_durable ?? false,
     is_actual_narration: prod.audio?.is_actual_narration ?? false,
     voiceover_status: prod.audio?.narration_audio_ready
       ? 'synthesized_tts_ready'
@@ -1217,6 +1236,7 @@ export async function synthesizeProductionNarrationForPackage(
     if (ambientRes.ok) {
       audio.ambient_wav_ready = true;
       audio.ambient_wav_bytes = ambientRes.bytes;
+      audio.ambient_object_key = ambientRes.object_key;
       audio.ambient_error = null;
     }
   }
@@ -1231,6 +1251,9 @@ export async function synthesizeProductionNarrationForPackage(
   audio.narration_audio_ready = true;
   audio.narration_audio_bytes = res.bytes;
   audio.narration_audio_file = res.fileName;
+  audio.narration_object_key = res.object_key;
+  audio.storage_provider = res.storage_provider;
+  audio.storage_durable = res.storage_durable;
   audio.narration_mime_type = res.mimeType;
   audio.narration_duration_seconds = res.totalDurationSeconds;
   audio.narration_provider_id = res.providerId;
@@ -1381,6 +1404,9 @@ export async function generateVisualStoryboards(
       asset_id: asset.id,
       asset_source: asset.asset_source,
       mime_type: asset.mime_type,
+      object_key: asset.object_key ?? null,
+      storage_provider: asset.storage_provider ?? 'local-fs',
+      storage_durable: asset.storage_durable ?? false,
       svg_ready: result.mimeType === 'image/svg+xml' || result.mimeType === 'image/png',
       asset_kind: result.isAiGenerated ? 'ai_scene_image' : 'svg_storyboard_preview',
       is_ai_generated: result.isAiGenerated,
@@ -1548,9 +1574,13 @@ export async function renderProductionVideo(
   const toolchain = detectMediaToolchain();
   const dims = getDimensionsForAspectRatio(aspectRatio, renderProfile === 'preview');
 
+  const renderId = `rnd-${randomUUID()}`;
   let videoGenerated = false;
   let mp4Bytes = 0;
   let mp4Duration = 0;
+  let mp4ObjectKey: string | null = null;
+  let mp4StorageProvider: MediaStorageMode = 'local-fs';
+  let mp4StorageDurable = false;
   let visualAssemblyMode: VisualAssemblyMode = 'none';
   let sceneFramesAssembled = 0;
   let subtitlesBurnedIn = false;
@@ -1616,6 +1646,7 @@ export async function renderProductionVideo(
       watermarkOpacity: watermarkEnabled ? watermarkOpacity : 0,
       bgmPreset,
       bgmVolume,
+      renderId,
       narrationAudioFileName: hasRealNarration ? prod.audio!.narration_audio_file : null,
       includeAmbientBed: true,
       transition,
@@ -1626,6 +1657,9 @@ export async function renderProductionVideo(
       videoGenerated = true;
       mp4Bytes = result.bytes;
       mp4Duration = result.durationSeconds;
+      mp4ObjectKey = result.object_key;
+      mp4StorageProvider = result.storage_provider;
+      mp4StorageDurable = result.storage_durable;
       visualAssemblyMode = result.visualAssemblyMode;
       sceneFramesAssembled = result.sceneFramesAssembled;
       subtitlesBurnedIn = result.subtitlesBurnedIn;
@@ -1669,7 +1703,7 @@ export async function renderProductionVideo(
     : 'storyboard_preview';
 
   prod.render = {
-    id: `rnd-${randomUUID()}`,
+    id: renderId,
     revision: prod.render.revision + 1,
     status,
     encoding_mode: encodingMode,
@@ -1678,6 +1712,9 @@ export async function renderProductionVideo(
     mp4_artifact_ready: videoGenerated,
     mp4_size_bytes: mp4Bytes,
     mp4_duration_seconds: mp4Duration,
+    object_key: mp4ObjectKey,
+    storage_provider: mp4StorageProvider,
+    storage_durable: mp4StorageDurable,
     render_kind: isNarratedComplete
       ? 'completed_narrated_mp4'
       : videoGenerated

@@ -180,8 +180,13 @@ const executionTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const recoveringJobIds = new Set<string>();
 const paramsByJobId = new Map<string, NormalizedJobParams>();
 
-function persistJob(job: BackgroundJob): void {
-  trackRepositoryWrite(getStorageRepository().saveJob(cloneJob(job)));
+function persistJob(job: BackgroundJob, context = 'job_state_write'): void {
+  trackRepositoryWrite(getStorageRepository().saveJob(cloneJob(job)), context);
+}
+
+async function persistJobCritical(job: BackgroundJob, context: string): Promise<void> {
+  await getStorageRepository().saveJob(cloneJob(job));
+  void context;
 }
 
 function buildParamsFromPersistedJob(job: BackgroundJob): NormalizedJobParams {
@@ -243,7 +248,10 @@ export function acquireJobLocks(
       const exp = Date.parse(entry.leaseExpiresAt);
       if (Number.isFinite(exp) && exp <= nowMs) {
         activeLocks.delete(key);
-        trackRepositoryWrite(getStorageRepository().releaseLock(key, entry.ownerJobId));
+        trackRepositoryWrite(
+          getStorageRepository().releaseLock(key, entry.ownerJobId),
+          'job_release_expired_lock',
+        );
       }
     }
   }
@@ -275,6 +283,7 @@ export function acquireJobLocks(
   if (acquired.length > 0) {
     trackRepositoryWrite(
       getStorageRepository().acquireLocks(jobId, acquired, leaseExpiresAt, nowMs),
+      'job_acquire_locks',
     );
   }
   return { ok: true };
@@ -286,7 +295,7 @@ export function releaseJobLock(key: string, ownerJobId: string): boolean {
     return false;
   }
   activeLocks.delete(key);
-  trackRepositoryWrite(getStorageRepository().releaseLock(key, ownerJobId));
+  trackRepositoryWrite(getStorageRepository().releaseLock(key, ownerJobId), 'job_release_lock');
   return true;
 }
 
@@ -297,12 +306,15 @@ export function releaseLocksForJob(job: BackgroundJob): number {
       released += 1;
     }
   }
-  trackRepositoryWrite(getStorageRepository().releaseLocksForJob(job.id));
+  trackRepositoryWrite(
+    getStorageRepository().releaseLocksForJob(job.id),
+    'job_release_all_locks',
+  );
   if (activeJobByKey.get(job.jobKey) === job.id) {
     activeJobByKey.delete(job.jobKey);
   }
   job.lockStatus = 'released';
-  persistJob(job);
+  persistJob(job, 'job_locks_released');
   return released;
 }
 
@@ -678,30 +690,52 @@ async function executeJob(job: BackgroundJob, params: NormalizedJobParams): Prom
   const nowMs = Date.now();
   const leaseExpiresAt = new Date(nowMs + activePolicy.leaseTimeoutMs).toISOString();
 
-  // Ensure lock ownership still belongs to this job before starting attempt
-  const lockCheck = acquireJobLocks(job.id, job.lockKeys, leaseExpiresAt);
-  if (!lockCheck.ok) {
-    const msg = `Cannot start job ${job.id}: lock "${lockCheck.lockKey}" held by ${lockCheck.ownerJobId}.`;
+  // Atomically claim the job AND verify/acquire its locks in storage so concurrent workers
+  // can never execute the same job or produce inconsistent lock/job ownership.
+  let claimed = false;
+  try {
+    claimed = await claimJobForExecutionAtomic(job.id, nowMs);
+  } catch (claimErr) {
+    const msg = claimErr instanceof Error ? claimErr.message : String(claimErr);
+    trackRepositoryWrite(Promise.reject(claimErr), 'job_atomic_claim');
     job.status = 'failed';
     job.completedAt = new Date().toISOString();
     job.nextRetryAt = null;
     job.leaseExpiresAt = null;
-    job.error = msg;
-    job.lastError = msg;
-    updateProgress(job, 'failed', job.progress.percent, msg);
+    job.error = `Atomic claim failed: ${msg}`;
+    job.lastError = job.error;
+    updateProgress(job, 'failed', job.progress.percent, job.error);
     if (activeJobByKey.get(job.jobKey) === job.id) {
       activeJobByKey.delete(job.jobKey);
     }
-    persistJob(job);
     return;
+  }
+
+  if (!claimed) {
+    // Another live worker already claimed this job, holds a conflicting lock, or recovered it.
+    return;
+  }
+
+  const nowIso = new Date(nowMs).toISOString();
+  for (const key of job.lockKeys) {
+    const existing = activeLocks.get(key);
+    if (!existing || existing.ownerJobId === job.id) {
+      activeLocks.set(key, {
+        key,
+        ownerJobId: job.id,
+        acquiredAt: existing?.acquiredAt ?? nowIso,
+        leaseExpiresAt,
+      });
+    }
   }
 
   job.status = 'running';
   if (!job.startedAt) {
-    job.startedAt = new Date(nowMs).toISOString();
+    job.startedAt = nowIso;
   }
   job.nextRetryAt = null;
   job.leaseExpiresAt = leaseExpiresAt;
+  job.lockStatus = 'held';
   updateProgress(
     job,
     params.operation,
@@ -767,8 +801,19 @@ async function executeJob(job: BackgroundJob, params: NormalizedJobParams): Prom
     job.completedAt = new Date().toISOString();
     job.nextRetryAt = null;
     job.leaseExpiresAt = null;
+    job.lockStatus = 'released';
     job.resultSummary = summarizeResult(params.operation, rawResult);
-    updateProgress(job, 'completed', 100, `Completed ${params.operation} pipeline stage.`);
+    job.progress = {
+      stage: 'completed',
+      percent: 100,
+      message: `Completed ${params.operation} pipeline stage.`,
+      updatedAt: job.completedAt,
+    };
+    try {
+      await persistJobCritical(job, 'job_completed');
+    } catch (persistErr) {
+      trackRepositoryWrite(Promise.reject(persistErr), 'job_completed');
+    }
     releaseLocksForJob(job);
   } catch (err) {
     if (job.recoveredAt || job.status !== 'running') {
@@ -786,12 +831,17 @@ async function executeJob(job: BackgroundJob, params: NormalizedJobParams): Prom
       const nextRetryIso = new Date(Date.now() + delayMs).toISOString();
       job.status = 'queued';
       job.nextRetryAt = nextRetryIso;
-      updateProgress(
-        job,
-        'retry_scheduled',
-        job.progress.percent,
-        `Transient error: ${message}. Retry ${job.retryCount}/${job.maxRetries} scheduled in ${delayMs}ms.`,
-      );
+      job.progress = {
+        stage: 'retry_scheduled',
+        percent: job.progress.percent,
+        message: `Transient error: ${message}. Retry ${job.retryCount}/${job.maxRetries} scheduled in ${delayMs}ms.`,
+        updatedAt: new Date().toISOString(),
+      };
+      try {
+        await persistJobCritical(job, 'job_retry_scheduled');
+      } catch (persistErr) {
+        trackRepositoryWrite(Promise.reject(persistErr), 'job_retry_scheduled');
+      }
 
       const timer = setTimeout(() => {
         retryTimers.delete(job.id);
@@ -804,8 +854,19 @@ async function executeJob(job: BackgroundJob, params: NormalizedJobParams): Prom
     job.status = 'failed';
     job.completedAt = new Date().toISOString();
     job.nextRetryAt = null;
+    job.lockStatus = 'released';
     job.error = message;
-    updateProgress(job, 'failed', job.progress.percent, `Failed: ${message}`);
+    job.progress = {
+      stage: 'failed',
+      percent: job.progress.percent,
+      message: `Failed: ${message}`,
+      updatedAt: job.completedAt,
+    };
+    try {
+      await persistJobCritical(job, 'job_failed');
+    } catch (persistErr) {
+      trackRepositoryWrite(Promise.reject(persistErr), 'job_failed');
+    }
     releaseLocksForJob(job);
   }
 }
@@ -902,6 +963,157 @@ export function enqueueBackgroundJob(
   }
 
   // Schedule execution asynchronously on the next event-loop tick so POST /api/jobs returns HTTP 202 immediately
+  const timer = setTimeout(() => {
+    executionTimers.delete(job.id);
+    void executeJob(job, params);
+  }, 0);
+  executionTimers.set(job.id, timer);
+
+  return cloneJob(job);
+}
+
+/**
+ * Durably acquires locks and saves the queued job record in the configured repository
+ * BEFORE returning success or scheduling execution. Rolls back locks if saving fails.
+ */
+export async function enqueueBackgroundJobDurable(
+  input: CreateJobInput,
+  actor?: JobActor | null,
+): Promise<BackgroundJob> {
+  recoverStaleJobs();
+
+  const params = validateAndNormalizeJobInput(input);
+  const jobKey = buildJobKey(
+    params.contentId,
+    params.operation,
+    params.profile.id,
+    params.evaluatorVersion,
+  );
+
+  const existingDuplicateId = activeJobByKey.get(jobKey);
+  if (existingDuplicateId) {
+    const existing = jobsById.get(existingDuplicateId);
+    if (existing && (existing.status === 'queued' || existing.status === 'running')) {
+      throw new JobConflictError(
+        `A ${existing.operation} job is already ${existing.status} for content "${params.contentId}" (profile: ${params.profile.id}).`,
+        existing.id,
+        'duplicate_job',
+        jobKey,
+      );
+    }
+    activeJobByKey.delete(jobKey);
+  }
+
+  const repo = getStorageRepository();
+  const jobId = randomUUID();
+  const lockKeys = buildLockKeys(params.contentId, params.operation);
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  // Save the job row first ONLY if no lock conflict? In Postgres, job_locks has FK -> background_jobs(id).
+  // So persist the job record first (or rely on unique active job_key index), then atomically acquire locks,
+  // rolling back the job record on lock conflict.
+  const job: BackgroundJob = {
+    id: jobId,
+    jobKey,
+    contentId: params.contentId,
+    operation: params.operation,
+    profileId: params.profile.id,
+    evaluatorVersion: params.evaluatorVersion,
+    createdBy: actor ? { userId: actor.userId, role: actor.role } : null,
+    status: 'queued',
+    progress: {
+      stage: 'queued',
+      percent: 0,
+      message: `Queued ${params.operation} job.`,
+      updatedAt: nowIso,
+    },
+    retryCount: 0,
+    maxRetries: params.maxRetries,
+    nextRetryAt: null,
+    lastError: null,
+    lockStatus: 'held',
+    lockKeys,
+    leaseExpiresAt: null,
+    recoveredAt: null,
+    resultSummary: null,
+    error: null,
+    createdAt: nowIso,
+    startedAt: null,
+    completedAt: null,
+  };
+
+  await repo.saveJob(cloneJob(job));
+
+  let lockResult: { ok: true } | { ok: false; lockKey: string; ownerJobId: string };
+  try {
+    lockResult = await repo.acquireLocks(jobId, lockKeys, null, nowMs);
+  } catch (err) {
+    // Do not leave an un-locked queued job behind if atomic lock acquisition fails
+    const failIso = new Date().toISOString();
+    const msg = err instanceof Error ? err.message : String(err);
+    await repo
+      .saveJob({
+        ...cloneJob(job),
+        status: 'failed',
+        lockStatus: 'released',
+        completedAt: failIso,
+        error: `Lock acquisition failed: ${msg}`,
+        lastError: `Lock acquisition failed: ${msg}`,
+      })
+      .catch((cleanupErr) => {
+        trackRepositoryWrite(Promise.reject(cleanupErr), 'job_lock_rollback_save');
+      });
+    throw err;
+  }
+
+  if (!lockResult.ok) {
+    const conflictIso = new Date().toISOString();
+    await repo
+      .saveJob({
+        ...cloneJob(job),
+        status: 'failed',
+        lockStatus: 'released',
+        completedAt: conflictIso,
+        error: `Conflict: lock "${lockResult.lockKey}" held by ${lockResult.ownerJobId}.`,
+        lastError: `Conflict: lock "${lockResult.lockKey}" held by ${lockResult.ownerJobId}.`,
+      })
+      .catch((cleanupErr) => {
+        trackRepositoryWrite(Promise.reject(cleanupErr), 'job_conflict_rollback_save');
+      });
+    throw new JobConflictError(
+      `Conflicting active job holds lock "${lockResult.lockKey}" for content "${params.contentId}".`,
+      lockResult.ownerJobId,
+      'stage_lock_conflict',
+      lockResult.lockKey,
+    );
+  }
+
+  for (const key of lockKeys) {
+    activeLocks.set(key, {
+      key,
+      ownerJobId: jobId,
+      acquiredAt: nowIso,
+      leaseExpiresAt: null,
+    });
+  }
+
+  jobsById.set(job.id, job);
+  paramsByJobId.set(job.id, params);
+  activeJobByKey.set(jobKey, job.id);
+  jobOrder.unshift(job.id);
+
+  if (jobOrder.length > MAX_JOBS_RETAINED) {
+    const removedId = jobOrder.pop();
+    if (removedId) {
+      const removed = jobsById.get(removedId);
+      if (removed && removed.status !== 'queued' && removed.status !== 'running') {
+        jobsById.delete(removedId);
+        paramsByJobId.delete(removedId);
+      }
+    }
+  }
+
   const timer = setTimeout(() => {
     executionTimers.delete(job.id);
     void executeJob(job, params);

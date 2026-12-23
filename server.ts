@@ -28,7 +28,7 @@ import {
 import {
   JobConflictError,
   JobValidationError,
-  enqueueBackgroundJob,
+  enqueueBackgroundJobDurable,
   getBackgroundJob,
   listBackgroundJobs,
   parseJobStatusFilter,
@@ -118,15 +118,15 @@ import {
 } from './src/server/analytics.js';
 import {
   SchedulerError,
-  createWorkflowSchedule,
-  deleteWorkflowSchedule,
+  createWorkflowScheduleDurable,
+  deleteWorkflowScheduleDurable,
   enqueueWorkflowRun,
   getWorkflowRun,
   listWorkflowRuns,
   listWorkflowSchedules,
   retryWorkflowRun,
   triggerScheduleNow,
-  updateWorkflowSchedule,
+  updateWorkflowScheduleDurable,
 } from './src/server/scheduler.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -457,12 +457,12 @@ export function createApp(options?: {
     }
   });
 
-  app.post('/api/jobs', requireAuth, requirePermission('jobs:create'), (req, res) => {
+  app.post('/api/jobs', requireAuth, requirePermission('jobs:create'), async (req, res) => {
     try {
       const actor = req.auth
         ? { userId: req.auth.user.id, role: req.auth.user.role }
         : null;
-      const job = enqueueBackgroundJob(req.body, actor);
+      const job = await enqueueBackgroundJobDurable(req.body, actor);
       return res.status(202).json(job);
     } catch (error) {
       if (error instanceof JobConflictError) {
@@ -1566,8 +1566,12 @@ export function createApp(options?: {
     requirePermission('production:read'),
     async (req, res) => {
       try {
-        await getProduction(req.params.productionId);
-        const buf = await readMediaBuffer(req.params.productionId, 'render.mp4');
+        const prod = await getProduction(req.params.productionId);
+        const buf = await readMediaBuffer(
+          req.params.productionId,
+          'render.mp4',
+          prod.render.object_key,
+        );
         if (!buf) {
           return res.status(404).json({ error: 'Rendered MP4 file not available yet.' });
         }
@@ -1593,8 +1597,12 @@ export function createApp(options?: {
     requirePermission('production:read'),
     async (req, res) => {
       try {
-        await getProduction(req.params.productionId);
-        const buf = await readMediaBuffer(req.params.productionId, 'ambient.wav');
+        const prod = await getProduction(req.params.productionId);
+        const buf = await readMediaBuffer(
+          req.params.productionId,
+          'ambient.wav',
+          prod.audio?.ambient_object_key,
+        );
         if (!buf) {
           return res.status(404).json({ error: 'Ambient WAV audio file not available yet.' });
         }
@@ -1621,7 +1629,11 @@ export function createApp(options?: {
       if (!prod.audio?.narration_audio_ready || !prod.audio.narration_audio_file) {
         return res.status(404).json({ error: 'Real TTS narration audio is unavailable.' });
       }
-      const buf = await readMediaBuffer(productionId, prod.audio.narration_audio_file);
+      const buf = await readMediaBuffer(
+        productionId,
+        prod.audio.narration_audio_file,
+        prod.audio.narration_object_key,
+      );
       if (!buf) {
         return res.status(404).json({ error: 'Real TTS narration audio is unavailable.' });
       }
@@ -1704,12 +1716,17 @@ export function createApp(options?: {
     requirePermission('production:read'),
     async (req, res) => {
       try {
-        await getProduction(req.params.productionId);
+        const prod = await getProduction(req.params.productionId);
         const sceneNum = Number(req.params.sceneNumber);
         if (!Number.isInteger(sceneNum) || sceneNum < 1 || sceneNum > 100) {
           return res.status(400).json({ error: 'Invalid scene number.' });
         }
-        const buf = await readMediaBuffer(req.params.productionId, `scene-${sceneNum}.svg`);
+        const frame = prod.visuals?.frames.find((f) => f.scene_number === sceneNum);
+        const buf = await readMediaBuffer(
+          req.params.productionId,
+          `scene-${sceneNum}.svg`,
+          frame?.object_key,
+        );
         if (!buf) {
           return res.status(404).json({ error: 'Storyboard SVG frame not found.' });
         }
@@ -2037,13 +2054,13 @@ export function createApp(options?: {
     return res.json({ schedules: listWorkflowSchedules() });
   });
 
-  app.post('/api/schedules', requireAuth, requirePermission('schedules:manage'), (req, res) => {
+  app.post('/api/schedules', requireAuth, requirePermission('schedules:manage'), async (req, res) => {
     try {
       if (!req.auth?.user) {
         return res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
       }
       const body = req.body && typeof req.body === 'object' ? req.body : {};
-      const schedule = createWorkflowSchedule({
+      const schedule = await createWorkflowScheduleDurable({
         name: body.name,
         action: body.action,
         targetId: body.targetId,
@@ -2067,12 +2084,12 @@ export function createApp(options?: {
     '/api/schedules/:scheduleId',
     requireAuth,
     requirePermission('schedules:manage'),
-    (req, res) => {
+    async (req, res) => {
       try {
         if (!req.auth?.user) {
           return res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
         }
-        const schedule = updateWorkflowSchedule(
+        const schedule = await updateWorkflowScheduleDurable(
           req.params.scheduleId,
           req.body && typeof req.body === 'object' ? req.body : {},
           { userId: req.auth.user.id, role: req.auth.user.role },
@@ -2092,18 +2109,23 @@ export function createApp(options?: {
     '/api/schedules/:scheduleId',
     requireAuth,
     requirePermission('schedules:manage'),
-    (req, res) => {
-      if (!req.auth?.user) {
-        return res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+    async (req, res) => {
+      try {
+        if (!req.auth?.user) {
+          return res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHENTICATED' });
+        }
+        const deleted = await deleteWorkflowScheduleDurable(req.params.scheduleId, {
+          userId: req.auth.user.id,
+          role: req.auth.user.role,
+        });
+        if (!deleted) {
+          return res.status(404).json({ error: 'Schedule not found.' });
+        }
+        return res.json({ ok: true });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : 'Failed to delete schedule';
+        return res.status(500).json({ error: msg });
       }
-      const deleted = deleteWorkflowSchedule(req.params.scheduleId, {
-        userId: req.auth.user.id,
-        role: req.auth.user.role,
-      });
-      if (!deleted) {
-        return res.status(404).json({ error: 'Schedule not found.' });
-      }
-      return res.json({ ok: true });
     },
   );
 

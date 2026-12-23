@@ -8,6 +8,11 @@ import {
   getGenrePalette,
   sanitizeIdSegment,
 } from './media.js';
+import {
+  buildVisualAssetObjectKey,
+  getMediaStorageProvider,
+  type MediaStorageMode,
+} from './mediaStorage.js';
 import { validateExternalApiBaseUrl } from './providers.js';
 import { getStorageRepository } from './repository.js';
 
@@ -33,6 +38,9 @@ export interface VisualAssetRecord {
   character_appearance_snapshot: string;
   mime_type: 'image/svg+xml' | 'image/png';
   file_name: string;
+  object_key?: string;
+  storage_provider?: MediaStorageMode;
+  storage_durable?: boolean;
   bytes: number;
   asset_source: VisualAssetSource;
   is_ai_generated: boolean;
@@ -545,12 +553,22 @@ export async function saveVisualAssetToLibrary(input: {
   characters: SceneCharacterAppearance[];
   result: ImageGenerationResult;
 }): Promise<VisualAssetRecord> {
-  await fs.mkdir(LIBRARY_DIR, { recursive: true });
   const id = `ast-${randomUUID()}`;
   const ext = input.result.mimeType === 'image/png' ? 'png' : 'svg';
   const fileName = `${sanitizeIdSegment(id)}.${ext}`;
-  const filePath = resolveSafeLibraryPath(fileName);
-  await fs.writeFile(filePath, input.result.buffer);
+  const objectKey = buildVisualAssetObjectKey(id, ext);
+  const objectRef = await getMediaStorageProvider().putObject(
+    objectKey,
+    input.result.buffer,
+    input.result.mimeType,
+  );
+
+  // Keep a local library copy only when using local-fs storage for backward compatibility with local dev tooling.
+  if (objectRef.storage_provider === 'local-fs') {
+    await fs.mkdir(LIBRARY_DIR, { recursive: true });
+    const filePath = resolveSafeLibraryPath(fileName);
+    await fs.writeFile(filePath, input.result.buffer);
+  }
 
   const record: VisualAssetRecord = {
     id,
@@ -568,6 +586,9 @@ export async function saveVisualAssetToLibrary(input: {
       .join(' | '),
     mime_type: input.result.mimeType,
     file_name: fileName,
+    object_key: objectRef.object_key,
+    storage_provider: objectRef.storage_provider,
+    storage_durable: objectRef.storage_durable,
     bytes: input.result.buffer.length,
     asset_source: input.result.assetSource,
     is_ai_generated: input.result.isAiGenerated,
@@ -604,6 +625,16 @@ export function getVisualAsset(assetId: string): VisualAssetRecord | null {
 export async function readVisualAssetBuffer(assetId: string): Promise<{ asset: VisualAssetRecord; buffer: Buffer } | null> {
   const asset = assetsById.get(assetId);
   if (!asset) return null;
+  if (asset.object_key) {
+    try {
+      const stored = await getMediaStorageProvider().getObject(asset.object_key);
+      if (stored) {
+        return { asset: structuredClone(asset), buffer: stored };
+      }
+    } catch {
+      // Fall through to legacy local file lookup if object storage read fails transiently
+    }
+  }
   try {
     const filePath = resolveSafeLibraryPath(asset.file_name);
     const buffer = await fs.readFile(filePath);

@@ -85,12 +85,12 @@ const runsById = new Map<string, WorkflowRun>();
 const runOrder: string[] = [];
 const activeTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
-function persistSchedule(schedule: WorkflowSchedule): void {
-  trackRepositoryWrite(getStorageRepository().saveSchedule(structuredClone(schedule)));
+function persistSchedule(schedule: WorkflowSchedule, context = 'schedule_write'): void {
+  trackRepositoryWrite(getStorageRepository().saveSchedule(structuredClone(schedule)), context);
 }
 
-function persistWorkflowRun(run: WorkflowRun): void {
-  trackRepositoryWrite(getStorageRepository().saveWorkflowRun(structuredClone(run)));
+function persistWorkflowRun(run: WorkflowRun, context = 'workflow_run_write'): void {
+  trackRepositoryWrite(getStorageRepository().saveWorkflowRun(structuredClone(run)), context);
 }
 
 function cleanName(raw: unknown): string {
@@ -284,9 +284,10 @@ export async function enqueueWorkflowRun(input: {
     completed_at: null,
   };
 
+  await getStorageRepository().saveWorkflowRun(structuredClone(run));
+
   runsById.set(run.id, run);
   runOrder.unshift(run.id);
-  persistWorkflowRun(run);
   if (runOrder.length > 100) {
     const oldId = runOrder.pop();
     if (oldId) runsById.delete(oldId);
@@ -308,13 +309,15 @@ export async function retryWorkflowRun(runId: string, actor: ProductionActor): P
     throw new SchedulerError('Only failed workflow runs can be retried.', 400);
   }
 
-  existing.status = 'queued';
-  existing.stage = 'queued';
-  existing.percent = 0;
-  existing.retry_count += 1;
-  existing.completed_at = null;
-  existing.message = `Manual retry queued by ${actor.userId}.`;
-  persistWorkflowRun(existing);
+  const candidate = structuredClone(existing);
+  candidate.status = 'queued';
+  candidate.stage = 'queued';
+  candidate.percent = 0;
+  candidate.retry_count += 1;
+  candidate.completed_at = null;
+  candidate.message = `Manual retry queued by ${actor.userId}.`;
+  await getStorageRepository().saveWorkflowRun(structuredClone(candidate));
+  Object.assign(existing, candidate);
 
   const sched = existing.schedule_id ? schedulesById.get(existing.schedule_id) : undefined;
   const timer = setTimeout(() => {
@@ -446,7 +449,62 @@ export function deleteWorkflowSchedule(scheduleId: string, actor: ProductionActo
   const existing = schedulesById.get(scheduleId);
   if (!existing) return false;
   schedulesById.delete(scheduleId);
-  trackRepositoryWrite(getStorageRepository().deleteSchedule(scheduleId));
+  trackRepositoryWrite(getStorageRepository().deleteSchedule(scheduleId), 'schedule_delete');
+  logEvent({
+    category: 'schedule',
+    message: `Deleted schedule "${existing.name}".`,
+    actor,
+  });
+  return true;
+}
+
+export async function createWorkflowScheduleDurable(input: {
+  name: unknown;
+  action: unknown;
+  targetId: unknown;
+  intervalMinutes?: unknown;
+  scheduledFor?: unknown;
+  maxRetries?: unknown;
+  options?: WorkflowSchedule['options'];
+  actor: ProductionActor;
+}): Promise<WorkflowSchedule> {
+  const schedule = createWorkflowSchedule(input);
+  try {
+    await getStorageRepository().saveSchedule(structuredClone(schedule));
+  } catch (err) {
+    schedulesById.delete(schedule.id);
+    throw err;
+  }
+  return schedule;
+}
+
+export async function updateWorkflowScheduleDurable(
+  scheduleId: string,
+  updates: { enabled?: unknown; intervalMinutes?: unknown },
+  actor: ProductionActor,
+): Promise<WorkflowSchedule> {
+  const prev = schedulesById.get(scheduleId);
+  const snapshot = prev ? structuredClone(prev) : null;
+  const updated = updateWorkflowSchedule(scheduleId, updates, actor);
+  try {
+    await getStorageRepository().saveSchedule(structuredClone(updated));
+  } catch (err) {
+    if (snapshot) {
+      schedulesById.set(scheduleId, snapshot);
+    }
+    throw err;
+  }
+  return updated;
+}
+
+export async function deleteWorkflowScheduleDurable(
+  scheduleId: string,
+  actor: ProductionActor,
+): Promise<boolean> {
+  const existing = schedulesById.get(scheduleId);
+  if (!existing) return false;
+  await getStorageRepository().deleteSchedule(scheduleId);
+  schedulesById.delete(scheduleId);
   logEvent({
     category: 'schedule',
     message: `Deleted schedule "${existing.name}".`,
