@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { CollectResearchResult, runCollectResearch } from './collectResearch.js';
+import { isServerlessRuntime } from './config.js';
 import { EnrichResearchResult, runEnrichResearch } from './enrichResearch.js';
 import {
   EVALUATOR_VERSION,
@@ -1417,11 +1418,14 @@ export async function hydrateAndRecoverJobsFromStorage(options?: {
   };
 }
 
-// Background stale-job sweep every 30s; .unref() ensures it never blocks process shutdown
-const staleSweepTimer = setInterval(() => {
-  recoverStaleJobs();
-}, 30_000);
-staleSweepTimer.unref();
+// Background stale-job sweep every 30s in persistent Node.js mode only; disabled on Vercel serverless.
+// .unref() ensures it never blocks process shutdown or tests.
+if (!isServerlessRuntime()) {
+  const staleSweepTimer = setInterval(() => {
+    recoverStaleJobs();
+  }, 30_000);
+  staleSweepTimer.unref();
+}
 
 export function resetJobsForTests(): void {
   clearJobsCacheForRestart();

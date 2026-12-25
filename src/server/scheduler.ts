@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isServerlessRuntime } from './config.js';
 import { logEvent } from './logger.js';
 import { AspectRatio, BgmPreset, WatermarkPosition } from './media.js';
 import { ProductionActor, runEndToEndProductionPipeline } from './production.js';
@@ -703,33 +704,36 @@ export async function hydrateAndRecoverSchedulerFromStorage(options?: {
   };
 }
 
-// Lightweight background tick for due schedules (.unref() so shutdown/tests never hang)
-const scheduleTick = setInterval(() => {
-  const nowMs = Date.now();
-  for (const sched of schedulesById.values()) {
-    if (!sched.enabled || !sched.next_run_at) continue;
-    const dueMs = Date.parse(sched.next_run_at);
-    if (!Number.isFinite(dueMs) || dueMs > nowMs) continue;
-    // Advance next_run_at before firing so it cannot double-fire
-    sched.next_run_at = sched.interval_minutes
-      ? new Date(nowMs + sched.interval_minutes * 60_000).toISOString()
-      : null;
-    if (!sched.interval_minutes) {
-      sched.enabled = false;
+// Lightweight background tick for due schedules in persistent Node.js mode only; disabled on Vercel serverless.
+// .unref() so shutdown/tests never hang.
+if (!isServerlessRuntime()) {
+  const scheduleTick = setInterval(() => {
+    const nowMs = Date.now();
+    for (const sched of schedulesById.values()) {
+      if (!sched.enabled || !sched.next_run_at) continue;
+      const dueMs = Date.parse(sched.next_run_at);
+      if (!Number.isFinite(dueMs) || dueMs > nowMs) continue;
+      // Advance next_run_at before firing so it cannot double-fire
+      sched.next_run_at = sched.interval_minutes
+        ? new Date(nowMs + sched.interval_minutes * 60_000).toISOString()
+        : null;
+      if (!sched.interval_minutes) {
+        sched.enabled = false;
+      }
+      sched.updated_at = new Date(nowMs).toISOString();
+      persistSchedule(sched);
+      void enqueueWorkflowRun({
+        action: sched.action,
+        targetId: sched.target_id,
+        scheduleId: sched.id,
+        maxRetries: sched.max_retries,
+        options: sched.options,
+        actor: sched.created_by,
+      }).catch(() => undefined);
     }
-    sched.updated_at = new Date(nowMs).toISOString();
-    persistSchedule(sched);
-    void enqueueWorkflowRun({
-      action: sched.action,
-      targetId: sched.target_id,
-      scheduleId: sched.id,
-      maxRetries: sched.max_retries,
-      options: sched.options,
-      actor: sched.created_by,
-    }).catch(() => undefined);
-  }
-}, 30_000);
-scheduleTick.unref();
+  }, 30_000);
+  scheduleTick.unref();
+}
 
 export function resetSchedulerForTests(): void {
   clearSchedulerCacheForRestart();

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
+import { isServerlessRuntime } from './config.js';
 
 export type UserRole = 'ADMIN' | 'RESEARCHER' | 'VIEWER';
 
@@ -158,9 +159,37 @@ export class AuthInputError extends Error {
   }
 }
 
+export const MIN_STAGING_MOCK_AUTH_SECRET_LENGTH = 32;
+
+/**
+ * Resolves the HMAC signing secret for staging mock authentication.
+ * - When STAGING_MOCK_AUTH_SECRET is provided, enforces >= 32 characters and derives a 32-byte key via SHA-256 (never logs or includes the raw value in errors).
+ * - When unset in Vercel serverless mode, fails closed so tokens never silently break across instances or cold starts.
+ * - When unset in local dev/tests, falls back to an ephemeral per-process random key.
+ */
+export function resolveStagingMockAuthSecret(env: NodeJS.ProcessEnv = process.env): Buffer {
+  const rawSecret = env.STAGING_MOCK_AUTH_SECRET?.trim() || '';
+  if (rawSecret) {
+    if (rawSecret.length < MIN_STAGING_MOCK_AUTH_SECRET_LENGTH) {
+      throw new Error(
+        `STAGING_MOCK_AUTH_SECRET must be at least ${MIN_STAGING_MOCK_AUTH_SECRET_LENGTH} characters long.`,
+      );
+    }
+    return crypto.createHash('sha256').update(rawSecret, 'utf8').digest();
+  }
+
+  if (isServerlessRuntime(env)) {
+    throw new Error(
+      'STAGING_MOCK_AUTH_SECRET is required when running in Vercel serverless mode so staging authentication tokens remain valid across instances and cold starts.',
+    );
+  }
+
+  return crypto.randomBytes(32);
+}
+
 /**
  * Development/Test-only authentication provider using in-memory test identities
- * and ephemeral HMAC-SHA256 bearer tokens. NOT for production authentication.
+ * and HMAC-SHA256 bearer tokens. NOT for production authentication.
  */
 export class MockTestAuthProvider implements AuthProvider {
   readonly name = 'development-mock-auth';
@@ -171,9 +200,8 @@ export class MockTestAuthProvider implements AuthProvider {
   private readonly descriptorsById = new Map<string, TestIdentityDescriptor>();
   private readonly revokedTokenIds = new Set<string>();
 
-  constructor(signingSecret?: Buffer) {
-    // Ephemeral per-process signing secret (never hardcoded)
-    this.signingSecret = signingSecret ?? crypto.randomBytes(32);
+  constructor(signingSecret?: Buffer, env: NodeJS.ProcessEnv = process.env) {
+    this.signingSecret = signingSecret ?? resolveStagingMockAuthSecret(env);
     this.reset();
   }
 

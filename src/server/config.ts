@@ -277,3 +277,8 @@ export function assertSafeEnvironmentConfig(): ServerConfig {
   cachedConfig = loadServerConfig();
   return cachedConfig;
 }
+
+export function isServerlessRuntime(env: NodeJS.ProcessEnv = process.env): boolean {
+  const vercelFlag = env.VERCEL?.trim().toLowerCase();
+  return vercelFlag === '1' || vercelFlag === 'true';
+}
